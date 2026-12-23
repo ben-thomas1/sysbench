@@ -29,12 +29,16 @@ typedef struct {
 
 /* Time-based measurement: all threads start together, run `fn` for the same
  * wall-clock window, and each thread's rate is measured over its own time.
- * Thread startup and teardown are outside the window. */
+ * Thread startup and teardown are outside the window. When `place` names a core
+ * type, the CPU is sampled after every callback; a run with over 5% of thread
+ * time on another type is repeated, and fails with SB_ERR_PLACEMENT after three. */
 sb_status_e sb_par_run(const sb_par_cfg *cfg, sb_par_result *out);
 
 /* Bias/pin the calling thread. `idx` selects among CPUs of that type on Linux
  * (round-robin); macOS uses QoS classes (PERF -> USER_INTERACTIVE,
- * EFF -> BACKGROUND, ANY -> USER_INTERACTIVE) since pinning is unavailable. */
+ * EFF -> BACKGROUND, ANY -> USER_INTERACTIVE) since pinning is unavailable.
+ * macOS: never block on an EFF thread (join, mutex) while it is being timed; the
+ * kernel then boosts it to a P-core. sb_par_run sleeps instead. */
 sb_status_e sb_thread_place_self(sb_core_e place, u32 idx);
 
 /* Number of CPUs usable for `place` (falls back to all CPUs if not hybrid). */

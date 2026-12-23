@@ -32,6 +32,11 @@ u64 mem_rng_next(u64 *state);
 /* Uniform in [0, bound), bound >= 1. */
 u32 mem_rng_below(u64 *state, u32 bound);
 
+/* Smallest cache level of a performance core that holds `bytes`: "L1", "L2",
+ * "L3", else "beyond L2" / "beyond L3". Nominal: a buffer the size of a cache
+ * already misses it in part, and macOS does not report its system-level cache. */
+const char *mem_level(u64 bytes);
+
 /* Section parts; each reports its own rows and returns only fatal errors. */
 sb_status_e mem_run_latency(const mem_arena *a);
 sb_status_e mem_run_bandwidth(const mem_arena *a);

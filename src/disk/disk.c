@@ -402,22 +402,23 @@ static sb_status_e seq_write_durable(int fd, u64 bytes, u64 *rng, f64 *out_gbs) 
 
 typedef sb_status_e (*sync_fn)(int fd);
 
-/* 4 KiB write at a random offset followed by `sync` each, for `window_ns`
+/* `blk`-byte write at a random offset followed by `sync` each, for `window_ns`
  * (at least 10 ops). Returns the mean time per write+sync. */
-static sb_status_e sync_latency(int fd, u64 file_bytes, sync_fn sync, u64 window_ns, u64 *rng, f64 *out_us) {
-    u8 *buf = alloc_io_buf(RND_BLK);
+static sb_status_e sync_latency(int fd, u64 file_bytes, u64 blk, sync_fn sync, u64 window_ns, u64 *rng,
+                                f64 *out_us) {
+    u8 *buf = alloc_io_buf(blk);
     if (buf == NULL) { return SB_ERR_NOMEM; }
-    rng_fill(rng, buf, RND_BLK);
+    rng_fill(rng, buf, blk);
 
-    u64         nblk = file_bytes / RND_BLK;
+    u64         nblk = file_bytes / blk;
     u64         n    = 0;
     sb_status_e s    = SB_OK;
     u64         t0   = sb_timer_now_ns();
     u64         t1   = t0;
     while (s == SB_OK && (n < 10 || t1 - t0 < window_ns)) {
-        u64 off = rng_below(rng, nblk) * RND_BLK;
-        stamp(buf, RND_BLK, off ^ n);
-        s = io_full(fd, buf, RND_BLK, off, true);
+        u64 off = rng_below(rng, nblk) * blk;
+        stamp(buf, blk, off ^ n);
+        s = io_full(fd, buf, blk, off, true);
         if (s == SB_OK) { s = sync(fd); }
         n++;
         t1 = sb_timer_now_ns();
@@ -485,6 +486,17 @@ static void run_random_read(int fd, const disk_cfg *cfg, u64 *rng) {
     }
 }
 
+/* Random-write block sizes: 4 KiB, plus the page size where it is larger. macOS
+ * writes whole pages, so a 4 KiB write to an uncached 16 KiB page first reads
+ * the page back (seen in the process's disk byte counts) and measures that read
+ * more than the drive's write path. */
+static u32 write_sizes(u64 out[2]) {
+    u64 page = sb_platform_get()->page_size;
+    out[0]   = RND_BLK;
+    out[1]   = page;
+    return page > RND_BLK ? 2 : 1;
+}
+
 static void run_writes(int fd, const disk_cfg *cfg, u64 *rng) {
     sb_report_group("Write (durable: " DURABLE_NAME " included in the time)");
     u64 bytes = cfg->file_bytes < SEQ_WRITE_MAX ? cfg->file_bytes : SEQ_WRITE_MAX;
@@ -496,48 +508,65 @@ static void run_writes(int fd, const disk_cfg *cfg, u64 *rng) {
      * the short warmup and the post-window tail, so the rate is slightly low.
      * Individual writes are not durable; per-write durable cost is the sync
      * latency group below. */
-    sb_report_info("Rand write+flush: 4 KiB writes for the window, then one durable flush;");
+    sb_report_info("Rand write+flush: random writes for the window, then one durable flush;");
     sb_report_info("  the rate includes the flush. Single writes are not made durable.");
-    static const struct { const char *name; u32 nthreads; } rows[] = {
-        { "Rand 4K write+flush, 1 thread",   1 },
-        { "Rand 4K write+flush, 4 threads",  4 },
-        { "Rand 4K write+flush, 16 threads", 16 },
-    };
-    for (size_t i = 0; i < SB_ARRAY_LEN(rows); i++) {
-        io_spec spec = {
-            .nthreads  = rows[i].nthreads,
-            .blk       = RND_BLK,
-            .write     = true,
-            .random    = true,
-            .chunk     = 4,
-            .warmup_ns = cfg->write_warmup_ns,
-            .window_ns = cfg->write_window_ns,
-        };
-        f64 ops = 0;
-        s = par_io(fd, cfg->file_bytes, &spec, rng, &ops);
-        u64 t0 = sb_timer_now_ns();
-        if (s == SB_OK) { s = sync_durable(fd); }
-        f64 sync_s = (f64)(sb_timer_now_ns() - t0) / 1e9;
-        f64 win_s  = (f64)cfg->write_window_ns / 1e9;
-        report(rows[i].name, s, ops * win_s / (win_s + sync_s), "IOPS");
+    u64 sizes[2];
+    u32 nsizes = write_sizes(sizes);
+#if defined(__APPLE__)
+    if (nsizes > 1) {
+        sb_report_info("4K rows include reading back the %lluK page around each write (macOS writes",
+                       (unsigned long long)(sizes[1] >> 10));
+        sb_report_info("  whole pages); the %lluK rows avoid that read.",
+                       (unsigned long long)(sizes[1] >> 10));
+    }
+#endif
+    static const u32 threads[] = { 1, 4, 16 };
+    for (u32 k = 0; k < nsizes; k++) {
+        for (size_t i = 0; i < SB_ARRAY_LEN(threads); i++) {
+            io_spec spec = {
+                .nthreads  = threads[i],
+                .blk       = sizes[k],
+                .write     = true,
+                .random    = true,
+                .chunk     = 4,
+                .warmup_ns = cfg->write_warmup_ns,
+                .window_ns = cfg->write_window_ns,
+            };
+            char name[64];
+            snprintf(name, sizeof(name), "Rand %lluK write+flush, %u thread%s", (unsigned long long)(sizes[k] >> 10),
+                     threads[i], threads[i] > 1 ? "s" : "");
+            f64 ops = 0;
+            s = par_io(fd, cfg->file_bytes, &spec, rng, &ops);
+            u64 t0 = sb_timer_now_ns();
+            if (s == SB_OK) { s = sync_durable(fd); }
+            f64 sync_s = (f64)(sb_timer_now_ns() - t0) / 1e9;
+            f64 win_s  = (f64)cfg->write_window_ns / 1e9;
+            report(name, s, ops * win_s / (win_s + sync_s), "IOPS");
+        }
     }
 }
 
 static void run_sync_latency(int fd, const disk_cfg *cfg, u64 *rng) {
-    sb_report_group("Sync latency (4 KiB write + sync, random offset)");
+    sb_report_group("Sync latency (one write + sync, random offset)");
     static const struct { const char *name; sync_fn fn; } rows[] = {
 #if defined(__APPLE__)
-        { "4K write+F_FULLFSYNC (durable)", sync_durable },
-        { "4K write+barrier (NOT durable)", sync_barrier },
-        { "4K write+fsync (NOT durable)",   sync_fsync },
+        { "write+F_FULLFSYNC (durable)", sync_durable },
+        { "write+barrier (NOT durable)", sync_barrier },
+        { "write+fsync (NOT durable)",   sync_fsync },
 #else
-        { "4K write+fdatasync (durable)",   sync_durable },
+        { "write+fdatasync (durable)",   sync_durable },
 #endif
     };
-    for (size_t i = 0; i < SB_ARRAY_LEN(rows); i++) {
-        f64 us = 0;
-        sb_status_e s = sync_latency(fd, cfg->file_bytes, rows[i].fn, cfg->sync_window_ns, rng, &us);
-        report(rows[i].name, s, us, "us");
+    u64 sizes[2];
+    u32 nsizes = write_sizes(sizes);
+    for (u32 k = 0; k < nsizes; k++) {
+        for (size_t i = 0; i < SB_ARRAY_LEN(rows); i++) {
+            char name[64];
+            snprintf(name, sizeof(name), "%lluK %s", (unsigned long long)(sizes[k] >> 10), rows[i].name);
+            f64 us = 0;
+            sb_status_e s = sync_latency(fd, cfg->file_bytes, sizes[k], rows[i].fn, cfg->sync_window_ns, rng, &us);
+            report(name, s, us, "us");
+        }
     }
 }
 
@@ -604,9 +633,10 @@ const sb_section sb_section_disk = {
         "  \"N threads\" means N synchronous I/Os in flight, not async queue depth.\n"
         "  Writes are durable (F_FULLFSYNC / fdatasync, timed): 1 GiB sequential,\n"
         "  random 4 KiB with 1/4/16 threads followed by one flush. Sync latency:\n"
-        "  write + sync per 4 KiB; macOS fsync and F_BARRIERFSYNC rows are labelled\n"
-        "  NOT durable.\n"
-        "  About 3.2 GiB is written per pass; needs 3 GiB free.\n",
+        "  one 4 KiB write + sync; macOS fsync and F_BARRIERFSYNC rows are labelled\n"
+        "  NOT durable. Both repeat at the page size where it is over 4 KiB: macOS\n"
+        "  must read the page around a smaller write.\n"
+        "  About 10 GB is written per pass on an M4 Pro; needs 3 GiB free.\n",
     .run        = disk_run,
     .repeatable = true,
 };

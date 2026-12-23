@@ -10,12 +10,14 @@
 #include "mem/mem_internal.h"
 #include "core/platform.h"
 #include "core/report.h"
+#include "core/thread.h"
 
 #include <stdio.h>
 
 #define LAT_MIN_BYTES   (4ULL << 10)
 #define CHASE_PER_REP   61u
 #define TLB_MAX_PAGES   32768u
+#define CORE_WINDOW_NS  100'000'000ULL
 #define RNG_SEED        0x9E3779B97F4A7C15ULL
 
 static const u32 tlb_pages[] = { 16, 64, 256, 1024, 2048, 4096, 8192, TLB_MAX_PAGES };
@@ -58,13 +60,53 @@ static void **build_cycle(u8 *base, u32 n, size_t stride, u32 *perm, u64 *rng) {
     return (void **)(void *)base;
 }
 
-static sb_status_e measure_chain(void **start, f64 *out_ns) {
+/* Walks the whole cycle once before timing. Building it touches the nodes in
+ * address order and leaves part of the buffer cached; a timed run shorter than
+ * one cycle (64 MiB needs ~55 ms) would hit those lines and read too low. */
+static sb_status_e measure_chain(void **start, u32 n, f64 *out_ns) {
     chase_ctx   c = { .p = start };
     f64         ns_rep = 0;
+    chase_rep(&c, n / CHASE_PER_REP + 1);
     sb_status_e s = mem_time_best(chase_rep, &c, &ns_rep);
     if (s != SB_OK) { return s; }
     *out_ns = ns_rep / CHASE_PER_REP;
     return SB_OK;
+}
+
+static u64 chase_work(void *ctx, u32 tid, u64 chunk) {
+    (void)tid;
+    chase_rep(ctx, chunk);
+    return chunk;
+}
+
+/* L1 and L2 latency of another core type, at half of each cache. Goes through
+ * sb_par_run, which pins the thread and checks where it ran. */
+static void core_latency(const mem_arena *a, u32 *perm, u64 *rng, sb_core_e place, const char *core,
+                         u64 l1d, u64 l2) {
+    const u64 sizes[2]  = { l1d / 2, l2 / 2 };
+    size_t    line      = sb_platform_get()->cache_line;
+    for (u32 i = 0; i < 2; i++) {
+        if (sizes[i] < line * 2 || sizes[i] > a->bytes) { continue; }  /* unknown */
+        u32 n = (u32)(sizes[i] / line);
+        while ((n & (n - 1)) != 0) { n &= n - 1; }  /* power of two, as the chase needs */
+
+        char name[64], sz[24];
+        snprintf(name, sizeof(name), "Latency %s (%s L%u)", sb_fmt_size((u64)n * line, sz, sizeof(sz)), core, i + 1);
+        chase_ctx  c   = { .p = build_cycle(a->base, n, line, perm, rng) };
+        sb_par_cfg cfg = {
+            .nthreads  = 1,
+            .place     = place,
+            .window_ns = CORE_WINDOW_NS,
+            .chunk     = 1000,
+            .fn        = chase_work,
+            .ctx       = &c,
+        };
+        sb_par_result r;
+        sb_status_e   s = sb_par_run(&cfg, &r);
+        if (s == SB_OK && r.units_per_sec <= 0) { s = SB_ERR_RANGE; }
+        if (s == SB_OK) { sb_report_value(name, 1e9 / (r.units_per_sec * CHASE_PER_REP), "ns", SB_KIND_MEASURED); }
+        else            { sb_report_error(name, s); }
+    }
 }
 
 sb_status_e mem_run_latency(const mem_arena *a) {
@@ -89,11 +131,11 @@ sb_status_e mem_run_latency(const mem_arena *a) {
     while ((size_t)tlb_max * (page + line) > a->bytes) { tlb_max /= 2; }
 
     for (u64 bytes = LAT_MIN_BYTES; bytes <= a->bytes; bytes *= 2) {
-        snprintf(name, sizeof(name), "Latency %s", sb_fmt_size(bytes, sz, sizeof(sz)));
+        snprintf(name, sizeof(name), "Latency %s (%s)", sb_fmt_size(bytes, sz, sizeof(sz)), mem_level(bytes));
         u32  n     = (u32)(bytes / line);
         void **st  = build_cycle(a->base, n, line, perm, &rng);
         f64  ns    = 0;
-        sb_status_e s = measure_chain(st, &ns);
+        sb_status_e s = measure_chain(st, n, &ns);
         if (s != SB_OK) {
             sb_report_error(name, s);
             continue;
@@ -101,6 +143,8 @@ sb_status_e mem_run_latency(const mem_arena *a) {
         sb_report_value(name, ns, "ns", SB_KIND_MEASURED);
         if (n == tlb_max) { packed_ns = ns; }
     }
+    core_latency(a, perm, &rng, SB_CORE_EFF, "E-core", p->eff_l1d_bytes, p->eff_l2_bytes);
+    core_latency(a, perm, &rng, SB_CORE_LPE, "LPE-core", p->lpe_l1d_bytes, p->lpe_l2_bytes);
 
     /* TLB: one line per page, stepping page + line so lines also spread over
      * cache sets. The data is at most tlb_max lines (4 MiB at 128 B), so it
@@ -115,7 +159,7 @@ sb_status_e mem_run_latency(const mem_arena *a) {
                  sb_fmt_size((u64)n * page, sz, sizeof(sz)));
         void **st = build_cycle(a->base, n, page + line, perm, &rng);
         f64    ns = 0;
-        sb_status_e s = measure_chain(st, &ns);
+        sb_status_e s = measure_chain(st, n, &ns);
         if (s != SB_OK) {
             sb_report_error(name, s);
             continue;

@@ -76,6 +76,7 @@ inc_src    = include_directories('src')
 
 if host == 'darwin'
   metal_dep  = dependency('appleframeworks', modules: ['Metal', 'Foundation'])
+  iokit_dep  = dependency('appleframeworks', modules: ['IOKit', 'CoreFoundation'])
   coreml_dep = dependency('appleframeworks', modules: ['CoreML', 'Foundation'])
   blas_dep   = dependency('appleframeworks', modules: ['Accelerate'])
   has_blas   = true

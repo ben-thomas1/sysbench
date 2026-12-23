@@ -1,5 +1,7 @@
 #include "core/platform.h"
 
+#include <CoreFoundation/CoreFoundation.h>
+#include <IOKit/IOKitLib.h>
 #include <stdio.h>
 #include <string.h>
 #include <sys/sysctl.h>
@@ -13,6 +15,37 @@ static u64 sysctl_u64(const char *name) {
     /* some keys are 32-bit */
     if (sz == sizeof(u32)) { return (u64)(u32)v; }
     return v;
+}
+
+/* Core type of one device-tree CPU node, stored at its logical id: the number
+ * pthread_cpu_number_np() returns (the node names skip ids). */
+static void read_cpu_node(io_registry_entry_t e, u8 type[SB_MAX_CPUS]) {
+    CFTypeRef id      = IORegistryEntryCreateCFProperty(e, CFSTR("logical-cpu-id"), kCFAllocatorDefault, 0);
+    CFTypeRef cluster = IORegistryEntryCreateCFProperty(e, CFSTR("cluster-type"), kCFAllocatorDefault, 0);
+    i32       cpu     = -1;
+    if (id != NULL && CFGetTypeID(id) == CFNumberGetTypeID()) { CFNumberGetValue(id, kCFNumberSInt32Type, &cpu); }
+    if (cpu >= 0 && cpu < SB_MAX_CPUS && cluster != NULL && CFGetTypeID(cluster) == CFDataGetTypeID() &&
+        CFDataGetLength(cluster) > 0) {
+        u8 c      = CFDataGetBytePtr(cluster)[0];
+        type[cpu] = c == 'P' ? SB_CORE_PERF : c == 'E' ? SB_CORE_EFF : SB_CORE_ANY;
+    }
+    if (id != NULL)      { CFRelease(id); }
+    if (cluster != NULL) { CFRelease(cluster); }
+}
+
+/* Only the device tree says which type each CPU is; sysctl has counts alone. */
+static void read_cpu_types(u8 type[SB_MAX_CPUS]) {
+    io_registry_entry_t cpus = IORegistryEntryFromPath(kIOMainPortDefault, "IODeviceTree:/cpus");
+    io_iterator_t       it   = 0;
+    if (cpus == 0) { return; }
+    if (IORegistryEntryGetChildIterator(cpus, kIODeviceTreePlane, &it) == KERN_SUCCESS) {
+        for (io_registry_entry_t e = IOIteratorNext(it); e != 0; e = IOIteratorNext(it)) {
+            read_cpu_node(e, type);
+            IOObjectRelease(e);
+        }
+        IOObjectRelease(it);
+    }
+    IOObjectRelease(cpus);
 }
 
 void sb_platform_query_os(sb_platform *out) {
@@ -34,6 +67,7 @@ void sb_platform_query_os(sb_platform *out) {
     if (sysctl_u64("hw.nperflevels") >= 2) {
         out->nperf = (u32)sysctl_u64("hw.perflevel0.logicalcpu");
         out->neff  = (u32)sysctl_u64("hw.perflevel1.logicalcpu");
+        read_cpu_types(out->cpu_type);
     }
 
     out->cache_line = (u32)sysctl_u64("hw.cachelinesize");

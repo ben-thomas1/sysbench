@@ -12,8 +12,6 @@
 #define PAR_BLOCK       (4ULL << 20)      /* bytes per sb_par_run work call */
 #define PAR_WINDOW_NS   500'000'000ULL
 
-static const u64 store_sizes[] = { 32ULL << 10, 256ULL << 10, 4ULL << 20, 64ULL << 20, 512ULL << 20 };
-
 /* --- Single thread --- */
 
 typedef struct {
@@ -59,7 +57,7 @@ static void read_sweep(const mem_arena *a) {
     snprintf(title, sizeof(title), "Read bandwidth: 1 thread, %s loads, 8 chains", mem_kern_isa);
     sb_report_group(title);
     for (u64 bytes = READ_MIN_BYTES; bytes <= a->bytes; bytes *= 4) {
-        snprintf(name, sizeof(name), "Read %s", sb_fmt_size(bytes, sz, sizeof(sz)));
+        snprintf(name, sizeof(name), "Read %s (%s)", sb_fmt_size(bytes, sz, sizeof(sz)), mem_level(bytes));
         f64 v = 0;
         sb_status_e s = measure_gbps(read_rep, a->base, (size_t)bytes, &v);
         if (s == SB_OK) { sb_report_value(name, v, "GB/s", SB_KIND_PEAK); }
@@ -68,15 +66,23 @@ static void read_sweep(const mem_arena *a) {
 }
 
 static void store_sweep(const mem_arena *a) {
+    const sb_platform *p = sb_platform_get();
+    /* Half of each cache, so the buffer fits with room to spare; then DRAM. */
+    const struct { const char *level; u64 bytes; } sizes[] = {
+        { "L1",   p->l1d_bytes / 2 },
+        { "L2",   p->l2_bytes / 2 },
+        { "L3",   p->l3_bytes / 2 },
+        { "DRAM", a->bytes / 2 },
+    };
     char name[64], sz[24];
     sb_report_group("Store bandwidth: 1 thread, best of 128 and 256 B/iter loops");
     sb_report_info("No barrier between passes; one dsb sy / mfence before the timer stops.");
     f64 big128 = 0, big256 = 0;
     u64 big    = 0;
-    for (size_t i = 0; i < SB_ARRAY_LEN(store_sizes); i++) {
-        u64 bytes = store_sizes[i];
-        if (bytes > a->bytes) { break; }
-        snprintf(name, sizeof(name), "Store %s", sb_fmt_size(bytes, sz, sizeof(sz)));
+    for (size_t i = 0; i < SB_ARRAY_LEN(sizes); i++) {
+        u64 bytes = sizes[i].bytes / MEM_KERN_GRAIN * MEM_KERN_GRAIN;
+        if (bytes == 0 || bytes > a->bytes) { continue; }  /* unknown or absent level */
+        snprintf(name, sizeof(name), "Store %s (%s)", sb_fmt_size(bytes, sz, sizeof(sz)), sizes[i].level);
         f64 v128 = 0, v256 = 0;
         sb_status_e s = measure_gbps(store128_rep, a->base, (size_t)bytes, &v128);
         if (s == SB_OK) { s = measure_gbps(store256_rep, a->base, (size_t)bytes, &v256); }
@@ -145,7 +151,8 @@ static u64 par_copy_work(void *ctx, u32 tid, u64 chunk) {
     return 2 * chunk;
 }
 
-static void par_measure(const mem_arena *a, const char *name, u32 nthreads, sb_core_e place, bool copy) {
+static void par_measure(const mem_arena *a, const char *name, u32 nthreads, sb_core_e place, bool copy,
+                        sb_kind_e kind) {
     par_ctx *c = SB_MALLOC(sizeof(*c));
     if (c == NULL) {
         sb_report_error(name, SB_ERR_NOMEM);
@@ -176,7 +183,7 @@ static void par_measure(const mem_arena *a, const char *name, u32 nthreads, sb_c
         sb_report_error(name, s);
         return;
     }
-    sb_report_value(name, r.units_per_sec / 1e9, "GB/s", copy ? SB_KIND_MEASURED : SB_KIND_PEAK);
+    sb_report_value(name, r.units_per_sec / 1e9, "GB/s", kind);
 }
 
 static void par_sweep(const mem_arena *a) {
@@ -202,18 +209,28 @@ static void par_sweep(const mem_arena *a) {
         bool all_p = p->nperf > 0 && n == p->nperf;
         snprintf(name, sizeof(name), "Read DRAM, %u threads%s", n,
                  n == p->ncpu ? " (all)" : all_p ? " (P-cores)" : "");
-        par_measure(a, name, n, all_p ? SB_CORE_PERF : SB_CORE_ANY, false);
+        par_measure(a, name, n, all_p ? SB_CORE_PERF : SB_CORE_ANY, false, SB_KIND_PEAK);
     }
     if (p->neff > 0) {
+#if defined(__APPLE__)
+        /* Background QoS runs the E-cores at a reduced clock: not their peak. */
+        snprintf(name, sizeof(name), "Read DRAM, %u E-cores, bg QoS", p->neff);
+        par_measure(a, name, p->neff, SB_CORE_EFF, false, SB_KIND_MEASURED);
+#else
         snprintf(name, sizeof(name), "Read DRAM, %u E-core threads", p->neff);
-        par_measure(a, name, p->neff, SB_CORE_EFF, false);
+        par_measure(a, name, p->neff, SB_CORE_EFF, false, SB_KIND_PEAK);
+#endif
+    }
+    if (p->nlpe > 0) {
+        snprintf(name, sizeof(name), "Read DRAM, %u LPE-core threads", p->nlpe);
+        par_measure(a, name, p->nlpe, SB_CORE_LPE, false, SB_KIND_PEAK);
     }
 
     sb_report_info("memcpy rows count bytes read + bytes written (2 x bytes copied).");
-    par_measure(a, "Copy DRAM (memcpy), 1 thread", 1, SB_CORE_ANY, true);
+    par_measure(a, "Copy DRAM (memcpy), 1 thread", 1, SB_CORE_ANY, true, SB_KIND_MEASURED);
     if (p->ncpu > 1) {
         snprintf(name, sizeof(name), "Copy DRAM (memcpy), %u threads", p->ncpu);
-        par_measure(a, name, p->ncpu, SB_CORE_ANY, true);
+        par_measure(a, name, p->ncpu, SB_CORE_ANY, true, SB_KIND_MEASURED);
     }
 }
 

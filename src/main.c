@@ -84,7 +84,8 @@ static void detailed_help(void) {
            "Default is a single quick pass of every section. --repeat N runs each\n"
            "section N times and reports median, min and max per result.\n"
            "Values tagged [peak] are hardware ceilings, [effective] are nominal work\n"
-           "divided by time, [estimate] depend on stated assumptions.\n\n");
+           "divided by time, [estimate] depend on stated assumptions.\n"
+           "Exits with 1 if any result is an error; skipped (n/a) results are fine.\n\n");
     for (u32 i = 0; i < NSECTIONS; i++) {
         printf("%s (%s)\n%s\n", sections[i]->title, sections[i]->name, sections[i]->help);
     }
@@ -151,7 +152,8 @@ int main(int argc, char **argv) {
     /* Legacy modules use rand() for shuffles and offsets. */
     srand(0x5eed);
 
-    bool first = true;
+    bool first  = true;
+    bool failed = false;
     for (u32 i = 0; i < NSECTIONS; i++) {
         const sb_section *s = sections[i];
         if (!selected[i]) { continue; }
@@ -162,7 +164,10 @@ int main(int argc, char **argv) {
             /* Legacy module: prints its own header and table; runs once. */
             if (repeat > 1) { fprintf(stderr, "  [%s: --repeat not supported yet, running once]\n", s->name); }
             sb_status_e st = s->run();
-            if (st != SB_OK) { printf("  %s failed: %s\n", s->name, sb_status_str(st)); }
+            if (st != SB_OK) {
+                printf("  %s failed: %s\n", s->name, sb_status_str(st));
+                failed = true;
+            }
             continue;
         }
         sb_report_section_begin(s->title, repeat);
@@ -171,10 +176,11 @@ int main(int argc, char **argv) {
             sb_status_e st = s->run();
             if (st != SB_OK) {
                 printf("  %s failed: %s\n", s->name, sb_status_str(st));
+                failed = true;
                 break;
             }
         }
         sb_report_section_end();
     }
-    return 0;
+    return failed || sb_report_failures() > 0 ? 1 : 0;
 }

@@ -30,6 +30,7 @@ sb_status_e sb_thread_place_self(sb_core_e place, u32 idx) {
     u32 n = p->ncpu;
     if (place == SB_CORE_PERF && p->nperf > 0) { ids = p->perf_ids; n = p->nperf; }
     if (place == SB_CORE_EFF && p->neff > 0) { ids = p->eff_ids; n = p->neff; }
+    if (place == SB_CORE_LPE && p->nlpe > 0) { ids = p->lpe_ids; n = p->nlpe; }
     if (n == 0) { return SB_ERR_UNSUPPORTED; }
     if (place == SB_CORE_ANY) { return SB_OK; } /* let the scheduler spread threads */
     cpu_set_t set;
@@ -37,6 +38,25 @@ sb_status_e sb_thread_place_self(sb_core_e place, u32 idx) {
     CPU_SET(ids[idx % n], &set);
     return pthread_setaffinity_np(pthread_self(), sizeof(set), &set) == 0 ? SB_OK : SB_ERR_SYS;
 #endif
+}
+
+/* Share of thread time allowed on another core type. With one thread per P-core,
+ * macOS lends a core to the system for 0-3% of the time; a wrong placement is
+ * near 100%. At 5% the rate is off by under 4%. */
+#define MAX_MISPLACED 0.05
+#define MAX_ATTEMPTS  3      /* strays come in short bursts when other processes wake up */
+
+/* Core type the calling thread is on; SB_CORE_ANY when unknown. */
+static sb_core_e current_type(void) {
+    const sb_platform *p = sb_platform_get();
+#if defined(__APPLE__)
+    size_t cpu = 0;
+    if (pthread_cpu_number_np(&cpu) != 0 || cpu >= SB_MAX_CPUS) { return SB_CORE_ANY; }
+#else
+    int cpu = sched_getcpu();
+    if (cpu < 0 || cpu >= SB_MAX_CPUS) { return SB_CORE_ANY; }
+#endif
+    return (sb_core_e)p->cpu_type[cpu];
 }
 
 typedef struct {
@@ -47,6 +67,7 @@ typedef struct {
     atomic_bool      *stop;
     u64               units;
     u64               ns;
+    u64               off_ns;   /* time on another core type than cfg->place */
     sb_status_e       status;
 } worker_arg;
 
@@ -68,16 +89,25 @@ static void *worker(void *p) {
     }
 
     u64 units = 0;
+    u64 off   = 0;
     t0 = sb_timer_now_ns();
+    u64 last = t0;
     while (!atomic_load_explicit(a->stop, memory_order_relaxed)) {
         units += cfg->fn(cfg->ctx, a->tid, cfg->chunk);
+        if (cfg->place == SB_CORE_ANY) { continue; }
+        u64       now  = sb_timer_now_ns();
+        sb_core_e type = current_type();
+        if (type != SB_CORE_ANY && type != cfg->place) { off += now - last; }
+        last = now;
     }
-    a->ns    = sb_timer_now_ns() - t0;
-    a->units = units;
+    a->ns     = sb_timer_now_ns() - t0;
+    a->units  = units;
+    a->off_ns = off;
     return NULL;
 }
 
-sb_status_e sb_par_run(const sb_par_cfg *cfg, sb_par_result *out) {
+/* One warmup and window; SB_ERR_PLACEMENT when threads strayed. */
+static sb_status_e run_once(const sb_par_cfg *cfg, sb_par_result *out) {
     memset(out, 0, sizeof(*out));
     if (cfg->fn == NULL || cfg->nthreads == 0 || cfg->chunk == 0) { return SB_ERR_INVALID; }
     if (cfg->nthreads > SB_MAX_CPUS) { return SB_ERR_RANGE; }
@@ -124,17 +154,27 @@ sb_status_e sb_par_run(const sb_par_cfg *cfg, sb_par_result *out) {
     if (st == SB_OK) {
         out->nthreads = n;
         out->min_rate = 1e300;
+        f64 ns = 0, off = 0;
         for (u32 i = 0; i < n; i++) {
             if (args[i].status != SB_OK) { st = args[i].status; }
             if (args[i].ns == 0) { st = SB_ERR_RANGE; continue; }
             f64 rate = (f64)args[i].units / ((f64)args[i].ns / 1e9);
+            ns  += (f64)args[i].ns;
+            off += (f64)args[i].off_ns;
             out->units         += (f64)args[i].units;
             out->units_per_sec += rate;
             if (rate < out->min_rate) { out->min_rate = rate; }
             if (rate > out->max_rate) { out->max_rate = rate; }
         }
+        if (st == SB_OK && off > MAX_MISPLACED * ns) { st = SB_ERR_PLACEMENT; }
     }
     SB_FREE(args);
     SB_FREE(th);
+    return st;
+}
+
+sb_status_e sb_par_run(const sb_par_cfg *cfg, sb_par_result *out) {
+    sb_status_e st = SB_ERR_PLACEMENT;
+    for (u32 i = 0; i < MAX_ATTEMPTS && st == SB_ERR_PLACEMENT; i++) { st = run_once(cfg, out); }
     return st;
 }

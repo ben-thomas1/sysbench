@@ -55,6 +55,14 @@ sb_status_e mem_time_best(mem_rep_fn fn, void *ctx, f64 *out_ns_per_rep) {
     return SB_OK;
 }
 
+const char *mem_level(u64 bytes) {
+    const sb_platform *p = sb_platform_get();
+    if (bytes <= p->l1d_bytes) { return "L1"; }
+    if (bytes <= p->l2_bytes)  { return "L2"; }
+    if (bytes <= p->l3_bytes)  { return "L3"; }
+    return p->l3_bytes > 0 ? "beyond L3" : p->l2_bytes > 0 ? "beyond L2" : "cache unknown";
+}
+
 /* --- Arena: one prefaulted mapping reused by every test --- */
 
 static sb_status_e arena_init(mem_arena *a) {
@@ -122,11 +130,12 @@ const sb_section sb_section_mem = {
     .title      = "Memory Latency & Bandwidth",
     .help       =
         "  Latency: pointer chase through one random cycle, stride = cache line,\n"
-        "  4 KiB to 1 GiB; TLB rows touch one line per page to show page-walk cost.\n"
+        "  4 KiB to 1 GiB, each labelled with the cache level it fits; Linux adds E-core\n"
+        "  L1/L2. TLB rows touch one line per page to show page-walk cost.\n"
         "  Read bandwidth: one thread over a size sweep, then DRAM with 2, 4, all\n"
         "  P-cores, all cores and E-cores (time-based); memcpy counts read + write bytes.\n"
-        "  Store bandwidth: best of two loop shapes per size, plus the slower shape\n"
-        "  and non-temporal stores at DRAM size. Atomics: uncontended fetch_add\n"
+        "  Store bandwidth: half of each cache level and DRAM, best of two loop shapes,\n"
+        "  plus the slower shape and non-temporal stores at DRAM size. Atomics: uncontended fetch_add\n"
         "  latency, independent-add throughput and CAS latency; contended fetch_add\n"
         "  on one line as aggregate Mops/s and per-thread ns/op. malloc+free pairs at\n"
         "  64 B, 4 KiB and 1 MiB, and a held batch of mixed sizes freed in random order.\n",
