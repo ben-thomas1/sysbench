@@ -361,5 +361,4 @@ const sb_section sb_section_gpu = {
         "  (filter rate), and a 256 MiB texture read once (texture path from DRAM).\n"
         "  Vulkan prefers a discrete GPU; SB_GPU_DEVICE=<index|name> overrides.\n",
     .run        = gpu_run,
-    .repeatable = true,
 };

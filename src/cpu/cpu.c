@@ -19,6 +19,7 @@ typedef struct {
     char      title[64];   /* group header */
     char      tag[16];     /* test-name suffix, e.g. "1T", "10P", "4E", "14T" */
     sb_core_e place;
+    sb_kind_e kind;
     u32       nthreads;
 } run_cfg;
 
@@ -27,7 +28,7 @@ static u64 chunk_for(u32 insns) {
     return c ? c : 1;
 }
 
-static sb_status_e run_kernel(const sb_cpu_kernel *k, const run_cfg *c, f64 *out) {
+static sb_status_e run_kernel(const sb_cpu_kernel *k, const run_cfg *c, f64 *out, f64 *out_strayed) {
     sb_par_cfg cfg = {
         .nthreads  = c->nthreads,
         .place     = c->place,
@@ -39,7 +40,8 @@ static sb_status_e run_kernel(const sb_cpu_kernel *k, const run_cfg *c, f64 *out
     sb_status_e s = sb_par_run(&cfg, &r);
     if (s != SB_OK) { return s; }
     if (r.units_per_sec <= 0) { return SB_ERR_RANGE; }
-    *out = r.units_per_sec * k->ops / 1e9;
+    *out         = r.units_per_sec * k->ops / 1e9;
+    *out_strayed = r.strayed;
     return SB_OK;
 }
 
@@ -52,41 +54,52 @@ static void run_group(const sb_cpu_kernel *ks, u32 nk, const run_cfg *c) {
             sb_report_skip(name, ks[i].skip);
             continue;
         }
-        f64 v = 0;
-        sb_status_e s = run_kernel(&ks[i], c, &v);
+        f64 v = 0, strayed = 0;
+        sb_status_e s = run_kernel(&ks[i], c, &v, &strayed);
         if (s != SB_OK) {
             sb_report_error(name, s);
             continue;
         }
-        sb_report_value(name, v, ks[i].unit, SB_KIND_PEAK);
+        sb_report_value(name, v, ks[i].unit, c->kind);
+        if (strayed > SB_MAX_STRAYED) { sb_report_note("reads low: %.0f%% of thread time on E-cores", 100 * strayed); }
     }
 }
 
 static u32 build_configs(const sb_platform *p, run_cfg *out) {
-    bool hybrid = p->nperf > 0 && p->neff > 0;
+    bool hybrid = p->nperf > 0;
     u32  n      = 0;
-    out[n] = (run_cfg){ .place = SB_CORE_PERF, .nthreads = 1 };
+    out[n] = (run_cfg){ .place = SB_CORE_PERF, .kind = SB_KIND_PEAK, .nthreads = 1 };
     snprintf(out[n].title, sizeof(out[n].title), "%s", hybrid ? "Single thread, P-core" : "Single thread");
     snprintf(out[n].tag, sizeof(out[n].tag), "1T");
     n++;
     if (p->ncpu > 1) {
-        out[n] = (run_cfg){ .place = SB_CORE_ANY, .nthreads = p->ncpu };
+        out[n] = (run_cfg){ .place = SB_CORE_ANY, .kind = SB_KIND_PEAK, .nthreads = p->ncpu };
         snprintf(out[n].title, sizeof(out[n].title), "All cores, %u threads", p->ncpu);
         snprintf(out[n].tag, sizeof(out[n].tag), "%uT", p->ncpu);
         n++;
     }
     if (hybrid) {
-        out[n] = (run_cfg){ .place = SB_CORE_PERF, .nthreads = p->nperf };
+        out[n] = (run_cfg){ .place = SB_CORE_PERF, .kind = SB_KIND_PEAK, .nthreads = p->nperf };
         snprintf(out[n].title, sizeof(out[n].title), "P-cores, %u threads", p->nperf);
         snprintf(out[n].tag, sizeof(out[n].tag), "%uP", p->nperf);
         n++;
-        out[n] = (run_cfg){ .place = SB_CORE_EFF, .nthreads = p->neff };
+    }
+    if (p->neff > 0) {
 #if defined(__APPLE__)
-        snprintf(out[n].title, sizeof(out[n].title), "E-cores, %u threads, BACKGROUND QoS", p->neff);
+        /* Background QoS lowers the clock, so this is not what the cores can do. */
+        out[n] = (run_cfg){ .place = SB_CORE_EFF, .kind = SB_KIND_MEASURED, .nthreads = p->neff };
+        snprintf(out[n].title, sizeof(out[n].title), "E-cores, %u threads, background QoS", p->neff);
 #else
+        out[n] = (run_cfg){ .place = SB_CORE_EFF, .kind = SB_KIND_PEAK, .nthreads = p->neff };
         snprintf(out[n].title, sizeof(out[n].title), "E-cores, %u threads", p->neff);
 #endif
         snprintf(out[n].tag, sizeof(out[n].tag), "%uE", p->neff);
+        n++;
+    }
+    if (p->nlpe > 0) {
+        out[n] = (run_cfg){ .place = SB_CORE_LPE, .kind = SB_KIND_PEAK, .nthreads = p->nlpe };
+        snprintf(out[n].title, sizeof(out[n].title), "Low-power E-cores, %u threads", p->nlpe);
+        snprintf(out[n].tag, sizeof(out[n].tag), "%uLPE", p->nlpe);
         n++;
     }
     return n;
@@ -201,14 +214,16 @@ static sb_status_e cpu_run(void) {
     const sb_platform *p = sb_platform_get();
     sb_cpu_kernel ks[SB_CPU_MAX_KERNELS];
     u32 nk = sb_cpu_kernels_get(ks);
-    run_cfg cfgs[4];
+    run_cfg cfgs[5];
     u32 nc = build_configs(p, cfgs);
 
-    if (p->nperf > 0 && p->neff > 0) {
-        sb_report_info("CPU: %s, %u logical CPUs (%uP + %uE)", p->cpu[0] ? p->cpu : p->arch, p->ncpu, p->nperf,
-                       p->neff);
+    const char *cpu = p->cpu[0] ? p->cpu : p->arch;
+    if (p->nlpe > 0) {
+        sb_report_info("CPU: %s, %u logical CPUs (%uP + %uE + %uLPE)", cpu, p->ncpu, p->nperf, p->neff, p->nlpe);
+    } else if (p->nperf > 0) {
+        sb_report_info("CPU: %s, %u logical CPUs (%uP + %uE)", cpu, p->ncpu, p->nperf, p->neff);
     } else {
-        sb_report_info("CPU: %s, %u logical CPUs", p->cpu[0] ? p->cpu : p->arch, p->ncpu);
+        sb_report_info("CPU: %s, %u logical CPUs", cpu, p->ncpu);
     }
     sb_report_info("SIMD: %s", sb_cpu_simd_name());
     sb_report_info("Kernels: %s.", sb_cpu_kernel_note());
@@ -217,14 +232,20 @@ static sb_status_e cpu_run(void) {
     sb_report_info("Runs are time-based: %llu ms warmup, %llu ms window, total = sum of per-thread rates.",
                    SB_WARMUP_NS / 1'000'000ULL, WINDOW_NS / 1'000'000ULL);
 #if defined(__APPLE__)
-    sb_report_info("Placement: QoS classes, P = USER_INTERACTIVE, E = BACKGROUND; the scheduler picks cores.");
-    sb_report_info("E-core rows: macOS runs BACKGROUND threads on the E cluster at a reduced clock");
-    sb_report_info("  (~1 GHz measured, 2.6 GHz max) shared with system daemons, so they are not the");
-    sb_report_info("  E-core peak. macOS cannot run the E-cores alone at full clock; the all-core");
-    sb_report_info("  rows include them at full clock.");
+    sb_report_info("Placement: QoS hints, P = USER_INTERACTIVE, E = BACKGROUND; the scheduler picks cores.");
+    sb_report_info("E-core rows show background work, not the E-core peak: macOS lowers the clock");
+    sb_report_info("  (~1 GHz of 2.6 GHz) and shares the cores with system daemons. It cannot run the");
+    sb_report_info("  E-cores alone at full clock; the all-core rows include them at full clock.");
 #else
-    sb_report_info("Placement: P/E groups pin one thread per CPU of that type; all-core threads are unpinned.");
+    sb_report_info("Placement: P/E/LPE groups pin one thread per CPU of that type; all-core threads are unpinned.");
 #endif
+    if (p->nperf > 0) {
+        if (p->cpu_type[p->cpu_ids[0]] != SB_CORE_ANY) {
+            sb_report_info("  Checked: a run with over 5%% of thread time on another core type is redone.");
+        } else {
+            sb_report_info("  NOT checked: the OS did not report each CPU's core type.");
+        }
+    }
     sb_report_info("Ops per cycle: clock from a dependent register add chain (assumed 1 cycle/add).");
     sb_cpu_pmu pmu;
     if (sb_cpu_pmu_init(&pmu) == SB_OK) {
@@ -248,13 +269,14 @@ const sb_section sb_section_cpu = {
                   "  SIMD FP64/FP32/FP16/INT32/INT16/INT8 and int8 dot product where the\n"
                   "  ISA has it). Kernels are inline-asm loops with enough independent\n"
                   "  accumulator chains to saturate the pipes; multiply-add = 2 ops.\n"
-                  "  Runs: one thread on a P-core, all cores, and on hybrid CPUs the P and\n"
-                  "  E cores separately (macOS: QoS classes; Linux: affinity). Time-based:\n"
+                  "  Runs: one thread on a P-core, all cores, and on hybrid CPUs the P, E and\n"
+                  "  low-power E cores separately (Linux: affinity; macOS: QoS hints, where E\n"
+                  "  rows are background work at a reduced clock). Placement is checked.\n"
+                  "  Time-based:\n"
                   "  each thread runs for a fixed window and the per-thread rates are summed.\n"
                   "  Ops per cycle: clock from a dependent add chain (estimate), or cycle and\n"
                   "  instruction counters via Linux perf_event when permitted (measured).\n"
                   "  Backends: NEON (FP16/DotProd detected at runtime); SSE2, AVX2 or\n"
                   "  AVX-512 chosen at build time from -march.\n",
     .run        = cpu_run,
-    .repeatable = true,
 };

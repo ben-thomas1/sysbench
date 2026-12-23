@@ -21,16 +21,23 @@ typedef struct {
     size_t bytes;
 } mem_arena;
 
-/* Timing: runs fn(ctx, reps) with reps doubled until one call takes >= 2 ms
- * (this also warms caches and TLBs), scales reps to ~25 ms, then keeps the
- * best (shortest) of 3 timed calls. Single thread, the caller's thread. */
 typedef void (*mem_rep_fn)(void *ctx, u64 reps);
+/* Reps for a ~25 ms call: doubles them until fn(ctx, reps) takes >= 2 ms (this
+ * also warms caches and TLBs), then scales. */
+sb_status_e mem_calibrate(mem_rep_fn fn, void *ctx, u64 *out_reps);
+/* Calibrates, then keeps the best (shortest) of 10 timed calls in a row. Single
+ * thread, the caller's thread. */
 sb_status_e mem_time_best(mem_rep_fn fn, void *ctx, f64 *out_ns_per_rep);
 
 /* Deterministic xorshift64* stream; seed must be non-zero. */
 u64 mem_rng_next(u64 *state);
 /* Uniform in [0, bound), bound >= 1. */
 u32 mem_rng_below(u64 *state, u32 bound);
+
+/* Smallest cache level of a performance core that holds `bytes`: "L1", "L2",
+ * "L3", else "beyond L2" / "beyond L3". Nominal: a buffer the size of a cache
+ * already misses it in part, and macOS does not report its system-level cache. */
+const char *mem_level(u64 bytes);
 
 /* Section parts; each reports its own rows and returns only fatal errors. */
 sb_status_e mem_run_latency(const mem_arena *a);

@@ -277,7 +277,7 @@ static void run_group(const gemm_group *g, void *a, void *b, void *c) {
             char why[64];
             if (ratio < 0.0) { snprintf(why, sizeof(why), "WRONG RESULT (NaN/Inf element)"); }
             else             { snprintf(why, sizeof(why), "WRONG RESULT (error %.3g x bound)", ratio); }
-            sb_report_skip(test, why);
+            sb_report_fail(test, why);
             continue;
         }
         sb_report_value(test, r.gflops, "GFLOPS", SB_KIND_MEASURED);
@@ -361,5 +361,4 @@ const sb_section sb_section_matrix = {
                   "  library throughput (2n^3 / time), not hardware peak; every result is\n"
                   "  checked against an FP64 reference outside the timed region.\n",
     .run        = matrix_run,
-    .repeatable = true,
 };

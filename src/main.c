@@ -1,6 +1,7 @@
 #include "core/platform.h"
 #include "core/report.h"
 #include "core/section.h"
+#include "core/timer.h"
 #include "core/types.h"
 
 #include "branch/branch.h"
@@ -16,6 +17,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/resource.h>
 
 static const sb_section *const sections[] = {
     &sb_section_cpu,
@@ -84,11 +86,34 @@ static void detailed_help(void) {
            "Default is a single quick pass of every section. --repeat N runs each\n"
            "section N times and reports median, min and max per result.\n"
            "Values tagged [peak] are hardware ceilings, [effective] are nominal work\n"
-           "divided by time, [estimate] depend on stated assumptions.\n\n");
+           "divided by time, [estimate] depend on stated assumptions.\n"
+           "Exits with 1 if any result is an error; skipped (n/a) results are fine.\n\n");
     for (u32 i = 0; i < NSECTIONS; i++) {
         printf("%s (%s)\n%s\n", sections[i]->title, sections[i]->name, sections[i]->help);
     }
     printf("See README.md for dependencies and measurement limitations.\n");
+}
+
+/* CPU seconds used so far by everything except this process and its children. */
+static f64 others_cpu_s(void) {
+    f64 own = 0;
+    int who[] = { RUSAGE_SELF, RUSAGE_CHILDREN };
+    for (u32 i = 0; i < SB_ARRAY_LEN(who); i++) {
+        struct rusage u;
+        if (getrusage(who[i], &u) != 0) { continue; }
+        own += (f64)(u.ru_utime.tv_sec + u.ru_stime.tv_sec) + (f64)(u.ru_utime.tv_usec + u.ru_stime.tv_usec) / 1e6;
+    }
+    return sb_platform_busy_s() - own;
+}
+
+/* A quiet Mac with its usual daemons shows 0.3-1.0 CPUs, two busy programs ~3. */
+#define NOISY_CPUS 1.5
+
+static void report_noise(f64 cpu_s, f64 wall_s) {
+    f64 cpus = wall_s > 0 ? cpu_s / wall_s : 0;
+    if (cpus <= 0) { return; }  /* no system-wide CPU time on this OS */
+    if (cpus > NOISY_CPUS) { printf("  NOISY: other programs used %.1f CPUs on average; results may read low\n", cpus); }
+    else                   { printf("  Other programs used %.1f CPUs on average\n", cpus); }
 }
 
 int main(int argc, char **argv) {
@@ -148,33 +173,29 @@ int main(int argc, char **argv) {
 
     setvbuf(stdout, NULL, _IOLBF, 0);
     (void)sb_platform_get();
-    /* Legacy modules use rand() for shuffles and offsets. */
-    srand(0x5eed);
 
-    bool first = true;
+    bool first  = true;
+    bool failed = false;
     for (u32 i = 0; i < NSECTIONS; i++) {
         const sb_section *s = sections[i];
         if (!selected[i]) { continue; }
         if (!first) { printf("\n"); }
         first = false;
 
-        if (!s->repeatable) {
-            /* Legacy module: prints its own header and table; runs once. */
-            if (repeat > 1) { fprintf(stderr, "  [%s: --repeat not supported yet, running once]\n", s->name); }
-            sb_status_e st = s->run();
-            if (st != SB_OK) { printf("  %s failed: %s\n", s->name, sb_status_str(st)); }
-            continue;
-        }
         sb_report_section_begin(s->title, repeat);
+        f64 others = others_cpu_s();
+        u64 t0     = sb_timer_now_ns();
         for (u32 p = 0; p < repeat; p++) {
             sb_report_pass_begin(p);
             sb_status_e st = s->run();
             if (st != SB_OK) {
                 printf("  %s failed: %s\n", s->name, sb_status_str(st));
+                failed = true;
                 break;
             }
         }
         sb_report_section_end();
+        report_noise(others_cpu_s() - others, (f64)(sb_timer_now_ns() - t0) / 1e9);
     }
-    return 0;
+    return failed || sb_report_failures() > 0 ? 1 : 0;
 }

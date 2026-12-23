@@ -263,5 +263,4 @@ const sb_section sb_section_npu = {
     .title      = "NPU Compute Throughput",
     .help       = SB_NPU_HELP,
     .run        = npu_run,
-    .repeatable = true,
 };

@@ -11,6 +11,7 @@ const char *sb_status_str(sb_status_e s) {
     case SB_ERR_IO:          return "I/O error";
     case SB_ERR_SYS:         return "system call failed";
     case SB_ERR_TIMEOUT:     return "timed out";
+    case SB_ERR_PLACEMENT:   return "ran on the wrong core type";
     }
     return "unknown error";
 }

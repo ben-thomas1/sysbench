@@ -17,8 +17,11 @@ verified). The build uses Meson and Ninja; `make` targets wrap them:
 | `make release` | optimized build in `build/release/`, linked as `./bench` — use this for numbers |
 | `make` | debug build with sanitizers and strict warnings, linked as `./bench-debug` |
 | `make install` | release build installed as `sysbench` in `~/.local/bin` (`-Duser_install=false` uses `<prefix>/bin`) |
+| `make test` | fast tests on the debug build (`make test-release`: release build) |
+| `make limits` | run the full suite and save it to `~/.agents/machine_limits.txt` (`LIMITS=<file>` to change); keeps the old file if any result fails |
 | `make smoke` | x86-64 Linux build and run inside Docker (build/run check only) |
-| `make clean` | remove `build/` and the links |
+| `make clean` | remove compiled files, keep the build configuration |
+| `make nuke` | remove `build/` and the links; needed after installing optional libraries or generating models |
 
 Fresh `make` builds default to Clang. Override it with `make CC=clang-19`
 or by setting `CC` in the environment. Meson caches the compiler for each build
@@ -58,7 +61,7 @@ OpenBLAS is optional:
 
 ```sh
 sudo pacman -S --needed openblas
-make clean
+make nuke
 make release
 ```
 
@@ -82,13 +85,20 @@ Run from the repository root so generated NPU models can be found:
 Values tagged `[peak]` are hardware ceilings, `[effective]` are nominal work
 divided by time, and `[estimate]` depend on stated assumptions.
 
+The exit status is 1 if any result is an error, otherwise 0; skipped (`n/a`)
+results do not count. With `--repeat`, a row that fails in some passes keeps its
+statistics and adds the number of failed passes and the first reason.
+
+Each section ends with the CPU time other programs used while it ran, marked
+`NOISY` above 1.5 CPUs; rerun those sections on a quieter machine.
+
 The full suite normally takes about one to two minutes on recent laptops.
 Run on AC power with other demanding applications idle when comparing results.
 Record the commit, compiler, OS, power mode, and library/driver versions.
 
 The disk section creates a uniquely named 2 GiB file under `build/` and
 unlinks it immediately, so even an interrupted run leaves nothing behind. It
-writes about 3.2 GiB per pass, needs 3 GiB free, and takes about 15 s. It
+writes about 10 GB per pass on an M4 Pro, needs 3 GiB free, and takes about 20 s. It
 measures the filesystem containing the repository.
 
 | Section | Selection | Measurement |
@@ -120,7 +130,7 @@ can run it directly (newer Python versions may lack native coremltools wheels):
 
 ```sh
 uv run tools/gen_npu_model.py models/
-make clean
+make nuke
 make release
 ./bench --only npu
 ```
@@ -153,19 +163,17 @@ If the SDK supplies an `openvino.pc` file, expose it through `PKG_CONFIG_PATH`.
 For an SDK without that file, pass its actual include and library paths:
 
 ```sh
-make clean
+make nuke
 meson setup build/release --buildtype=release -Db_lto=true -Db_pie=true \
   -Dopenvino_include=/path/to/openvino/runtime/include \
   -Dopenvino_libdir=/path/to/openvino/runtime/lib/intel64
 make release
 ```
 
-Generate the Linux model using NumPy only:
+Generate the Linux model (the script's metadata pulls in NumPy):
 
 ```sh
-python3 -m venv .venv
-.venv/bin/python -m pip install numpy
-.venv/bin/python tools/gen_openvino_model.py models/
+uv run tools/gen_openvino_model.py models/
 ./bench --only npu
 ```
 
@@ -195,9 +203,14 @@ parameters so the operation count matches the workload.
   CPUs the P-cores and E-cores are also measured separately. macOS has no
   pinning, so P = USER_INTERACTIVE and E = BACKGROUND QoS. macOS runs BACKGROUND
   threads at a reduced E-cluster clock and shares those cores with system daemons,
-  so the macOS E rows understate the E-core peak. The all-core rows include the
+  so the macOS E rows show background work, not the E-core peak, and carry no
+  `[peak]` tag. The all-core rows include the
   E-cores at full clock. Linux pins P/E threads by affinity; all-core threads are
-  unpinned.
+  unpinned. Intel low-power E-cores ("LPE": efficiency cores outside the L3 that the
+  P-cores use) get their own rows. Runs restricted to one core type check which CPU
+  each thread was on and repeat if over 5% of the time was on another type. After three
+  attempts the row is an error, except when every P-core is in use: other programs
+  then displace some threads, so the value is kept with a "reads low" note.
 - "Ops per cycle" divides by a clock measured with a dependent integer add chain,
   which assumes one cycle per add (an estimate). On Linux, when perf_event is
   permitted, user-mode cycle and instruction counters replace that clock, and
@@ -216,7 +229,10 @@ parameters so the operation count matches the workload.
   or may not be learned depending on the core and even the code layout; read
   their miss counts rather than assuming either.
 - Memory latency is a pointer chase through one random cycle with a stride of
-  the detected cache line (128 B on Apple Silicon, 64 B on x86). Large sizes
+  the detected cache line (128 B on Apple Silicon, 64 B on x86), timed after one
+  full untimed pass. Labels name the smallest P-core cache that holds the buffer;
+  "beyond L2" on Apple Silicon includes the system-level cache, whose size macOS
+  does not report. Linux adds L1 and L2 latency for E and LPE cores. Large sizes
   also miss the TLB; the TLB rows touch one line per page with data that stays
   in cache, and "Page walk" (an estimate) is how much of each large-size
   latency is address translation. Linux runs use base pages (THP disabled for
@@ -226,7 +242,11 @@ parameters so the operation count matches the workload.
   one thread over a size sweep, then DRAM with several threads, each streaming
   its own slice for a fixed time window. memcpy rows count bytes read plus bytes
   written (twice the bytes copied); write-allocate traffic is not counted.
-- Store rows are the better of two loop shapes per size. Some cores (Apple
+- Single-thread memory rows are the best of 10 trials over 250 ms. Store rows use 16
+  trials interleaved over ~3 s, because Apple P-cores switch between a fast (~140 GB/s)
+  and a slow (~104 GB/s) store mode at the same clock, for up to ~0.9 s at a time.
+- Store rows use half of each P-core cache and a DRAM-sized buffer, so the sizes
+  differ between machines. Each is the better of two loop shapes. Some cores (Apple
   M-series) only skip reading a line before overwriting it for certain loop
   shapes, so the slower shape is shown at DRAM size too. "Non-temporal" is a
   hint on AArch64 (`stnp`) and a cache-bypassing store on x86 (`movnt*`).
@@ -266,12 +286,16 @@ parameters so the operation count matches the workload.
   Drive/controller caches may still participate. “N threads” rows are N threads
   that each keep one synchronous I/O in flight, not asynchronous queue depth;
   a single QD1 stream underestimates sequential read (use the 4-thread row).
-  “Rand 4K write+flush” rows write for a fixed window and then flush once;
+  “Rand … write+flush” rows write for a fixed window and then flush once;
   the rate includes that flush, but single writes are not made durable.
+  macOS writes whole pages, so a 4 KiB write to an uncached 16 KiB page first
+  reads that page from the drive. Where the page is larger than 4 KiB, the
+  write and sync rows are repeated at the page size, which avoids the read
+  (about 5× faster for one thread on an M4 Pro).
   Rows marked “durable” include a drive cache flush in the timing:
   `F_FULLFSYNC` on macOS, `fdatasync` on Linux. On macOS, `fsync` and
   `F_BARRIERFSYNC` only reach the drive's volatile cache; those rows are marked
-  NOT durable (about 30× and 3× faster than a real flush on an M4 Pro). Random-write rates
+  NOT durable (at 4 KiB about 30× and 4× faster than a real flush on an M4 Pro). Random-write rates
   depend on the drive's internal state and vary by ±30% between runs.
 - `sys`: getuid is the bare kernel-trap cost; open+close of `/dev/null` is a
   file path that endpoint-security software hooks, so a large gap between the

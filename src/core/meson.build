@@ -3,5 +3,5 @@ core_lib = static_library('sb_core',
   'thread.c', 'report.c', 'stats.c',
   include_directories: inc_src,
   c_args: strict_args,
-  dependencies: threads,
+  dependencies: host == 'darwin' ? [threads, iokit_dep] : [threads],
 )

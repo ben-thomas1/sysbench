@@ -1,8 +1,12 @@
 #include "core/platform.h"
 
+#include <CoreFoundation/CoreFoundation.h>
+#include <IOKit/IOKitLib.h>
+#include <mach/mach.h>
 #include <stdio.h>
 #include <string.h>
 #include <sys/sysctl.h>
+#include <unistd.h>
 
 void sb_platform_query_os(sb_platform *out);
 
@@ -13,6 +17,37 @@ static u64 sysctl_u64(const char *name) {
     /* some keys are 32-bit */
     if (sz == sizeof(u32)) { return (u64)(u32)v; }
     return v;
+}
+
+/* Core type of one device-tree CPU node, stored at its logical id: the number
+ * pthread_cpu_number_np() returns (the node names skip ids). */
+static void read_cpu_node(io_registry_entry_t e, u8 type[SB_MAX_CPUS]) {
+    CFTypeRef id      = IORegistryEntryCreateCFProperty(e, CFSTR("logical-cpu-id"), kCFAllocatorDefault, 0);
+    CFTypeRef cluster = IORegistryEntryCreateCFProperty(e, CFSTR("cluster-type"), kCFAllocatorDefault, 0);
+    i32       cpu     = -1;
+    if (id != NULL && CFGetTypeID(id) == CFNumberGetTypeID()) { CFNumberGetValue(id, kCFNumberSInt32Type, &cpu); }
+    if (cpu >= 0 && cpu < SB_MAX_CPUS && cluster != NULL && CFGetTypeID(cluster) == CFDataGetTypeID() &&
+        CFDataGetLength(cluster) > 0) {
+        u8 c      = CFDataGetBytePtr(cluster)[0];
+        type[cpu] = c == 'P' ? SB_CORE_PERF : c == 'E' ? SB_CORE_EFF : SB_CORE_ANY;
+    }
+    if (id != NULL)      { CFRelease(id); }
+    if (cluster != NULL) { CFRelease(cluster); }
+}
+
+/* Only the device tree says which type each CPU is; sysctl has counts alone. */
+static void read_cpu_types(u8 type[SB_MAX_CPUS]) {
+    io_registry_entry_t cpus = IORegistryEntryFromPath(kIOMainPortDefault, "IODeviceTree:/cpus");
+    io_iterator_t       it   = 0;
+    if (cpus == 0) { return; }
+    if (IORegistryEntryGetChildIterator(cpus, kIODeviceTreePlane, &it) == KERN_SUCCESS) {
+        for (io_registry_entry_t e = IOIteratorNext(it); e != 0; e = IOIteratorNext(it)) {
+            read_cpu_node(e, type);
+            IOObjectRelease(e);
+        }
+        IOObjectRelease(it);
+    }
+    IOObjectRelease(cpus);
 }
 
 void sb_platform_query_os(sb_platform *out) {
@@ -34,6 +69,7 @@ void sb_platform_query_os(sb_platform *out) {
     if (sysctl_u64("hw.nperflevels") >= 2) {
         out->nperf = (u32)sysctl_u64("hw.perflevel0.logicalcpu");
         out->neff  = (u32)sysctl_u64("hw.perflevel1.logicalcpu");
+        read_cpu_types(out->cpu_type);
     }
 
     out->cache_line = (u32)sysctl_u64("hw.cachelinesize");
@@ -45,4 +81,15 @@ void sb_platform_query_os(sb_platform *out) {
     out->mem_bytes   = sysctl_u64("hw.memsize");
     /* Not exposed on Apple Silicon; present on Intel Macs. */
     out->freq_max_hz = sysctl_u64("hw.cpufrequency_max");
+}
+
+f64 sb_platform_busy_s(void) {
+    host_cpu_load_info_data_t c;
+    mach_msg_type_number_t    n    = HOST_CPU_LOAD_INFO_COUNT;
+    mach_port_t               host = mach_host_self();
+    kern_return_t             r    = host_statistics(host, HOST_CPU_LOAD_INFO, (host_info_t)&c, &n);
+    mach_port_deallocate(mach_task_self(), host);
+    if (r != KERN_SUCCESS) { return 0; }
+    u64 ticks = (u64)c.cpu_ticks[CPU_STATE_USER] + c.cpu_ticks[CPU_STATE_SYSTEM] + c.cpu_ticks[CPU_STATE_NICE];
+    return (f64)ticks / (f64)sysconf(_SC_CLK_TCK);
 }

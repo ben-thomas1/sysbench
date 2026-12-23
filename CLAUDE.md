@@ -1,8 +1,8 @@
 # bench — system benchmark suite
 
 Microbenchmarks for macOS on Apple Silicon (primary dev machine: M4 Pro) and Linux on x86-64.
-C23, plus Objective-C for Metal and Core ML. House style is `~/.agents/C.md` (bstd style) with
-the project prefix `sb_` / `SB_`.
+C23, plus Objective-C for Metal and Core ML. House style is the `c` skill, with the project prefix
+`sb_` / `SB_`; keep the layout of existing code.
 
 ## Status (2026-10)
 
@@ -23,17 +23,18 @@ must be read before touching a section. Probes go in that directory; raw results
 ```
 sysbench/
 ├── meson.build, meson.options   build definition (one meson.build per src/ dir)
-├── Makefile                     helpers: make (debug) · make release · make smoke · make clean
+├── Makefile                     helpers: make (debug) · make release · make limits · make smoke · make clean · make nuke
 ├── docker/                      Ubuntu 24.04 amd64 smoke image + script
 ├── tools/                       spv2h.py, NPU model generators (uv run tools/...)
 ├── models/                      generated NPU models (gitignored)
+├── tests/                       fast tests: report aggregation, core placement
 └── src/
     ├── main.c                   CLI, section list, repeat loop
     ├── core/                    shared API (headers next to .c files)
     │   ├── types.h              i8..u64, f32, f64, SB_MALLOC/SB_REALLOC/SB_FREE, SB_ARRAY_LEN
     │   ├── status.h/.c          sb_status_e (SB_OK = 0, shared failure categories)
     │   ├── timer.h/.c           sb_timer_now_ns(), sb_timer_spin(), SB_WARMUP_NS
-    │   ├── platform.h/.c        sb_platform_get(): OS, CPU, hybrid core ids, cache line, caches, memory
+    │   ├── platform.h/.c        sb_platform_get(): OS, CPU, hybrid core ids and types, cache line, caches, memory
     │   │   platform_{macos,linux}.c
     │   ├── thread.h/.c          sb_par_run(): time-based multithreaded runner; core-type placement
     │   ├── report.h/.c          sb_report_*: rows with kind tags; --repeat aggregation
@@ -49,6 +50,8 @@ sysbench/
 ```
 make            debug: -Og -g3, ASan+UBSan, strict warnings + -Werror on new code -> ./bench-debug
 make release    -O3 -march=native -ffast-math LTO PIE -> ./bench   (ALL reported numbers come from this)
+make test       fast tests on the debug build (make test-release: release build)
+make limits     full suite saved to ~/.agents/machine_limits.txt, only if every result succeeds
 make smoke      Docker x86-64: debug build, AVX2 build+run, SSE2 build+run, AVX-512 compile
 ```
 - Meson options: `-Dmarch=` (default native), `-Dblas=`, `-Dopenvino=`, `-Dopenvino_include=`, `-Dopenvino_libdir=`.
@@ -61,9 +64,10 @@ Use `src/sys/sys.c` or `src/disk/disk.c` as a template.
 1. The module directory owns everything: `<name>.h` declares `extern const sb_section sb_section_<name>;`, the sources
    define it, and `meson.build` appends to `module_libs`. Don't edit `main.c` or other modules.
 2. `run()` returns `sb_status_e`. Report results with `sb_report_value(test, value, unit, kind)`, failures with
-   `sb_report_error`, unsupported cases with `sb_report_skip`, context with `sb_report_info` (printed once), and tables
+   `sb_report_error` (or `sb_report_fail` with a reason; both make the exit status 1), unsupported cases with
+   `sb_report_skip`, context with `sb_report_info` (printed once), and tables
    with `sb_report_group`. Never `printf` results directly; `--repeat` depends on the report API.
-3. Set `.repeatable = true`. Test names must be stable across passes.
+3. Test names must be stable across passes. Qualify a doubtful value with `sb_report_note` right after it.
 4. Choose the right kind: `SB_KIND_PEAK` (kernel built to saturate a unit), `MEASURED`, `EFFECTIVE` (nominal work /
    time), `ESTIMATE` (depends on an assumption; say which in an info line).
 5. Allocate with `SB_MALLOC`/`SB_FREE`, or `SB_ALIGNED_ALLOC`/`SB_ALIGNED_FREE` for aligned buffers. Code that
@@ -75,8 +79,11 @@ Use `src/sys/sys.c` or `src/disk/disk.c` as a template.
    hot-loop disassembly.
 2. Warm up ≥ 200 ms before timing (`SB_WARMUP_NS`; `sb_par_run` does it for you).
 3. Multithreaded = time-based (`sb_par_run`), never equal work per thread.
-4. On hybrid CPUs, report per core type: macOS uses QoS (USER_INTERACTIVE → P, BACKGROUND → E); Linux uses affinity.
-5. Read hardware facts from `sb_platform_get()` (cache line is 128 B on Apple Silicon); never hard-code them.
+4. On hybrid CPUs, report per core type: macOS uses QoS (USER_INTERACTIVE → P, BACKGROUND → E); Linux uses affinity
+   and splits off Intel low-power E-cores. Run such tests through `sb_par_run`, which checks where threads ran. Never
+   block on a BACKGROUND thread (join, mutex) while timing it: macOS then boosts it to a P-core. macOS E-core numbers
+   are at a reduced clock, so never tag them `PEAK`.
+5. Read hardware facts at runtime from `sb_platform_get()` (cache line is 128 B on Apple Silicon); never hard-code them.
 6. Label what is measured: peak vs measured vs effective vs estimate; durable vs non-durable sync; wakeup vs transport.
 7. The default run must stay quick (whole suite ~1–2 min). Longer studies go behind `--repeat` or a dedicated flag.
 

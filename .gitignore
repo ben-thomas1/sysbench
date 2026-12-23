@@ -4,7 +4,7 @@ build/
 *.dSYM/
 .DS_Store
 
-# Generated model files (python3 scripts/gen_npu_model.py models/)
+# Generated model files (uv run tools/gen_npu_model.py models/)
 models/
 
 # Tool / editor config
