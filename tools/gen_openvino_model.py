@@ -1,11 +1,15 @@
 #!/usr/bin/env python3
+# /// script
+# requires-python = ">=3.10"
+# dependencies = ["numpy"]
+# ///
 """Generate an OpenVINO IR model (.xml + .bin) for NPU benchmarking.
 
 No dependencies beyond Python stdlib + numpy.
 Creates a chain of MatMul layers for the Linux benchmark. The Core ML
 benchmark uses a different convolution model; their TOPS are not comparable.
 
-Usage: python3 gen_openvino_model.py <output_dir>
+Usage: uv run tools/gen_openvino_model.py <output_dir>
 """
 
 import os

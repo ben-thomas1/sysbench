@@ -21,10 +21,12 @@ typedef struct {
     size_t bytes;
 } mem_arena;
 
-/* Timing: runs fn(ctx, reps) with reps doubled until one call takes >= 2 ms
- * (this also warms caches and TLBs), scales reps to ~25 ms, then keeps the
- * best (shortest) of 3 timed calls. Single thread, the caller's thread. */
 typedef void (*mem_rep_fn)(void *ctx, u64 reps);
+/* Reps for a ~25 ms call: doubles them until fn(ctx, reps) takes >= 2 ms (this
+ * also warms caches and TLBs), then scales. */
+sb_status_e mem_calibrate(mem_rep_fn fn, void *ctx, u64 *out_reps);
+/* Calibrates, then keeps the best (shortest) of 10 timed calls in a row. Single
+ * thread, the caller's thread. */
 sb_status_e mem_time_best(mem_rep_fn fn, void *ctx, f64 *out_ns_per_rep);
 
 /* Deterministic xorshift64* stream; seed must be non-zero. */

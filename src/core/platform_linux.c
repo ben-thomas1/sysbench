@@ -187,3 +187,13 @@ void sb_platform_query_os(sb_platform *out) {
     long pages = sysconf(_SC_PHYS_PAGES);
     if (pages > 0) { out->mem_bytes = (u64)pages * out->page_size; }
 }
+
+f64 sb_platform_busy_s(void) {
+    char line[256];
+    if (!read_line("/proc/stat", line, sizeof(line))) { return 0; }
+    /* cpu user nice system idle iowait irq softirq steal */
+    unsigned long long user = 0, nice = 0, sys = 0, idle = 0, iowait = 0, irq = 0, soft = 0, steal = 0;
+    if (sscanf(line, "cpu %llu %llu %llu %llu %llu %llu %llu %llu", &user, &nice, &sys, &idle, &iowait, &irq, &soft,
+               &steal) < 4) { return 0; }
+    return (f64)(user + nice + sys + irq + soft + steal) / (f64)sysconf(_SC_CLK_TCK);
+}

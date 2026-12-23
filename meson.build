@@ -105,3 +105,5 @@ executable('sysbench', 'src/main.c',
   install: true,
   install_dir: bindir,
 )
+
+subdir('tests')

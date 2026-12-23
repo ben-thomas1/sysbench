@@ -32,19 +32,19 @@ sb_status_e sb_thread_place_self(sb_core_e place, u32 idx) {
     if (place == SB_CORE_EFF && p->neff > 0) { ids = p->eff_ids; n = p->neff; }
     if (place == SB_CORE_LPE && p->nlpe > 0) { ids = p->lpe_ids; n = p->nlpe; }
     if (n == 0) { return SB_ERR_UNSUPPORTED; }
-    if (place == SB_CORE_ANY) { return SB_OK; } /* let the scheduler spread threads */
     cpu_set_t set;
     CPU_ZERO(&set);
-    CPU_SET(ids[idx % n], &set);
+    if (place == SB_CORE_ANY) {
+        /* Every allowed CPU, explicitly: a new thread inherits its creator's pin. */
+        for (u32 i = 0; i < n; i++) { CPU_SET(ids[i], &set); }
+    } else {
+        CPU_SET(ids[idx % n], &set);
+    }
     return pthread_setaffinity_np(pthread_self(), sizeof(set), &set) == 0 ? SB_OK : SB_ERR_SYS;
 #endif
 }
 
-/* Share of thread time allowed on another core type. With one thread per P-core,
- * macOS lends a core to the system for 0-3% of the time; a wrong placement is
- * near 100%. At 5% the rate is off by under 4%. */
-#define MAX_MISPLACED 0.05
-#define MAX_ATTEMPTS  3      /* strays come in short bursts when other processes wake up */
+#define MAX_ATTEMPTS 3      /* strays come in short bursts when other processes wake up */
 
 /* Core type the calling thread is on; SB_CORE_ANY when unknown. */
 static sb_core_e current_type(void) {
@@ -106,7 +106,7 @@ static void *worker(void *p) {
     return NULL;
 }
 
-/* One warmup and window; SB_ERR_PLACEMENT when threads strayed. */
+/* One warmup and window. */
 static sb_status_e run_once(const sb_par_cfg *cfg, sb_par_result *out) {
     memset(out, 0, sizeof(*out));
     if (cfg->fn == NULL || cfg->nthreads == 0 || cfg->chunk == 0) { return SB_ERR_INVALID; }
@@ -166,7 +166,7 @@ static sb_status_e run_once(const sb_par_cfg *cfg, sb_par_result *out) {
             if (rate < out->min_rate) { out->min_rate = rate; }
             if (rate > out->max_rate) { out->max_rate = rate; }
         }
-        if (st == SB_OK && off > MAX_MISPLACED * ns) { st = SB_ERR_PLACEMENT; }
+        out->strayed = ns > 0 ? off / ns : 0;
     }
     SB_FREE(args);
     SB_FREE(th);
@@ -174,7 +174,15 @@ static sb_status_e run_once(const sb_par_cfg *cfg, sb_par_result *out) {
 }
 
 sb_status_e sb_par_run(const sb_par_cfg *cfg, sb_par_result *out) {
-    sb_status_e st = SB_ERR_PLACEMENT;
-    for (u32 i = 0; i < MAX_ATTEMPTS && st == SB_ERR_PLACEMENT; i++) { st = run_once(cfg, out); }
-    return st;
+    for (u32 i = 0; i < MAX_ATTEMPTS; i++) {
+        sb_par_result r;
+        sb_status_e   st = run_once(cfg, &r);
+        if (st != SB_OK) { return st; }
+        if (i == 0 || r.strayed < out->strayed) { *out = r; }
+        if (out->strayed <= SB_MAX_STRAYED) { return SB_OK; }
+    }
+    /* With a thread on every P-core, any other program displaces one. The rate is
+     * low but still that of the P-cores; the caller notes `strayed`. */
+    bool all_perf = cfg->place == SB_CORE_PERF && cfg->nthreads >= sb_thread_count_for(SB_CORE_PERF);
+    return all_perf ? SB_OK : SB_ERR_PLACEMENT;
 }

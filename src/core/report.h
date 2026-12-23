@@ -24,6 +24,9 @@ void sb_report_section_end(void);
 void sb_report_info(const char *fmt, ...);
 void sb_report_group(const char *title);
 void sb_report_value(const char *test, f64 value, const char *unit, sb_kind_e kind);
+/* Qualifies the row reported just before, e.g. why it may read low. */
+[[gnu::format(printf, 1, 2)]]
+void sb_report_note(const char *fmt, ...);
 void sb_report_error(const char *test, sb_status_e s);
 void sb_report_fail(const char *test, const char *why);    /* error with a specific reason */
 void sb_report_skip(const char *test, const char *reason); /* not applicable here; not a failure */

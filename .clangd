@@ -1,6 +1,6 @@
 CompileFlags:
   Add:
-    - -Iinclude
+    - -Isrc
     - -Wall
     - -Wextra
     - -std=c23

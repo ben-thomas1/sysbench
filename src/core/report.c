@@ -17,6 +17,7 @@ typedef struct {
     char        unit[16];
     char        fail[64];   /* first failure */
     char        skip[64];
+    char        note[64];   /* latest sb_report_note */
     sb_kind_e   kind;
     f64        *vals;
     u32         nvals;
@@ -182,6 +183,20 @@ void sb_report_value(const char *test, f64 value, const char *unit, sb_kind_e ki
     if (e->nvals < g.passes) { e->vals[e->nvals++] = value; }
 }
 
+void sb_report_note(const char *fmt, ...) {
+    char    text[64];
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(text, sizeof(text), fmt, ap);
+    va_end(ap);
+    if (g.passes == 1) {
+        printf("    ^ %s\n", text);
+        fflush(stdout);
+        return;
+    }
+    if (g.cursor > g.group) { memcpy(g.e[g.cursor - 1].note, text, sizeof(text)); }
+}
+
 void sb_report_fail(const char *test, const char *why) {
     failures++;
     if (g.passes == 1) {
@@ -225,6 +240,7 @@ static void print_summary(const entry *e) {
     printf("  %-34s %12.2f %12.2f %12.2f %-10s %s%s(n=%u", e->test, s.median, s.min, s.max, e->unit, tag,
            tag[0] ? " " : "", s.n);
     if (e->nfail > 0) { printf(", %u FAILED: %s", e->nfail, e->fail); }
+    if (e->note[0] != '\0') { printf(", %s", e->note); }
     printf(")\n");
 }
 

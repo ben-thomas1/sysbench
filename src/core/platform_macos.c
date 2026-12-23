@@ -2,9 +2,11 @@
 
 #include <CoreFoundation/CoreFoundation.h>
 #include <IOKit/IOKitLib.h>
+#include <mach/mach.h>
 #include <stdio.h>
 #include <string.h>
 #include <sys/sysctl.h>
+#include <unistd.h>
 
 void sb_platform_query_os(sb_platform *out);
 
@@ -79,4 +81,15 @@ void sb_platform_query_os(sb_platform *out) {
     out->mem_bytes   = sysctl_u64("hw.memsize");
     /* Not exposed on Apple Silicon; present on Intel Macs. */
     out->freq_max_hz = sysctl_u64("hw.cpufrequency_max");
+}
+
+f64 sb_platform_busy_s(void) {
+    host_cpu_load_info_data_t c;
+    mach_msg_type_number_t    n    = HOST_CPU_LOAD_INFO_COUNT;
+    mach_port_t               host = mach_host_self();
+    kern_return_t             r    = host_statistics(host, HOST_CPU_LOAD_INFO, (host_info_t)&c, &n);
+    mach_port_deallocate(mach_task_self(), host);
+    if (r != KERN_SUCCESS) { return 0; }
+    u64 ticks = (u64)c.cpu_ticks[CPU_STATE_USER] + c.cpu_ticks[CPU_STATE_SYSTEM] + c.cpu_ticks[CPU_STATE_NICE];
+    return (f64)ticks / (f64)sysconf(_SC_CLK_TCK);
 }

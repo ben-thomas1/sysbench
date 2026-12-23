@@ -8,6 +8,5 @@ typedef struct {
     const char *name;     /* CLI name: --only/--skip */
     const char *title;    /* section header */
     const char *help;     /* --help paragraph (lines start with two spaces) */
-    sb_status_e (*run)(void);
-    bool        repeatable; /* false: legacy code that prints directly; runs once */
+    sb_status_e (*run)(void);  /* one pass; row names must not change between passes */
 } sb_section;

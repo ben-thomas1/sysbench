@@ -19,19 +19,26 @@ typedef struct {
     void      *ctx;
 } sb_par_cfg;
 
+/* Share of thread time allowed on another core type. With one thread per P-core,
+ * macOS lends a core to the system for 0-3% of the time; a wrong placement is
+ * near 100%. At 5% the rate is off by under 4%. */
+#define SB_MAX_STRAYED 0.05
+
 typedef struct {
     u32 nthreads;
     f64 units;            /* total units completed in the window, all threads */
     f64 units_per_sec;    /* sum of per-thread rates */
     f64 min_rate;         /* slowest thread, units/s */
     f64 max_rate;         /* fastest thread, units/s */
+    f64 strayed;          /* share of thread time on another core type than `place` */
 } sb_par_result;
 
 /* Time-based measurement: all threads start together, run `fn` for the same
  * wall-clock window, and each thread's rate is measured over its own time.
  * Thread startup and teardown are outside the window. When `place` names a core
- * type, the CPU is sampled after every callback; a run with over 5% of thread
- * time on another type is repeated, and fails with SB_ERR_PLACEMENT after three. */
+ * type, the CPU is sampled after every callback; a run over SB_MAX_STRAYED is
+ * repeated, and after three attempts fails with SB_ERR_PLACEMENT. Runs that fill
+ * every P-core succeed instead with `strayed` set: note it beside the value. */
 sb_status_e sb_par_run(const sb_par_cfg *cfg, sb_par_result *out);
 
 /* Bias/pin the calling thread. `idx` selects among CPUs of that type on Linux

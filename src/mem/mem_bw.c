@@ -4,6 +4,7 @@
 #include "core/platform.h"
 #include "core/report.h"
 #include "core/thread.h"
+#include "core/timer.h"
 
 #include <stdio.h>
 #include <string.h>
@@ -65,6 +66,18 @@ static void read_sweep(const mem_arena *a) {
     }
 }
 
+/* Apple P-cores switch between a fast (~140 GB/s) and a slow (~104 GB/s) store
+ * mode at the same clock, in spells of up to ~0.9 s (cause unknown). The rounds
+ * therefore interleave every case, spreading each one's trials over ~3 s. */
+#define STORE_ROUNDS 16
+
+typedef struct {
+    mem_rep_fn fn;
+    bw_ctx     c;
+    u64        reps;
+    f64        gbps;   /* best round */
+} store_case;
+
 static void store_sweep(const mem_arena *a) {
     const sb_platform *p = sb_platform_get();
     /* Half of each cache, so the buffer fits with room to spare; then DRAM. */
@@ -74,46 +87,57 @@ static void store_sweep(const mem_arena *a) {
         { "L3",   p->l3_bytes / 2 },
         { "DRAM", a->bytes / 2 },
     };
-    char name[64], sz[24];
+    enum { DRAM = SB_ARRAY_LEN(sizes) - 1 };
+    store_case t[SB_ARRAY_LEN(sizes)][3] = {0};   /* 128 B loop, 256 B loop, non-temporal (DRAM only) */
     sb_report_group("Store bandwidth: 1 thread, best of 128 and 256 B/iter loops");
     sb_report_info("No barrier between passes; one dsb sy / mfence before the timer stops.");
-    f64 big128 = 0, big256 = 0;
-    u64 big    = 0;
-    for (size_t i = 0; i < SB_ARRAY_LEN(sizes); i++) {
+
+    for (u32 i = 0; i < SB_ARRAY_LEN(sizes); i++) {
         u64 bytes = sizes[i].bytes / MEM_KERN_GRAIN * MEM_KERN_GRAIN;
         if (bytes == 0 || bytes > a->bytes) { continue; }  /* unknown or absent level */
-        snprintf(name, sizeof(name), "Store %s (%s)", sb_fmt_size(bytes, sz, sizeof(sz)), sizes[i].level);
-        f64 v128 = 0, v256 = 0;
-        sb_status_e s = measure_gbps(store128_rep, a->base, (size_t)bytes, &v128);
-        if (s == SB_OK) { s = measure_gbps(store256_rep, a->base, (size_t)bytes, &v256); }
-        if (s != SB_OK) {
-            sb_report_error(name, s);
-            continue;
+        const mem_rep_fn fns[3] = { store128_rep, store256_rep, i == DRAM ? store_nt_rep : NULL };
+        for (u32 k = 0; k < 3 && fns[k] != NULL; k++) {
+            t[i][k] = (store_case){ .fn = fns[k], .c = { .buf = a->base, .bytes = (size_t)bytes } };
+            sb_status_e s = mem_calibrate(fns[k], &t[i][k].c, &t[i][k].reps);
+            if (s != SB_OK) {
+                sb_report_error("Store bandwidth", s);
+                return;
+            }
         }
-        sb_report_value(name, v128 > v256 ? v128 : v256, "GB/s", SB_KIND_PEAK);
-        big128 = v128;
-        big256 = v256;
-        big    = bytes;
     }
-    if (big == 0) { return; }
+    for (u32 r = 0; r < STORE_ROUNDS; r++) {
+        for (u32 i = 0; i < SB_ARRAY_LEN(sizes); i++) {
+            for (u32 k = 0; k < 3; k++) {
+                store_case *x = &t[i][k];
+                if (x->fn == NULL) { continue; }
+                u64 t0 = sb_timer_now_ns();
+                x->fn(&x->c, x->reps);
+                f64 v = (f64)x->c.bytes * (f64)x->reps / (f64)(sb_timer_now_ns() - t0);
+                if (v > x->gbps) { x->gbps = v; }
+            }
+        }
+    }
 
-    sb_fmt_size(big, sz, sizeof(sz));
+    char name[64], sz[24];
+    for (u32 i = 0; i < SB_ARRAY_LEN(sizes); i++) {
+        if (t[i][0].fn == NULL) { continue; }
+        snprintf(name, sizeof(name), "Store %s (%s)", sb_fmt_size(t[i][0].c.bytes, sz, sizeof(sz)), sizes[i].level);
+        f64 v128 = t[i][0].gbps, v256 = t[i][1].gbps;
+        sb_report_value(name, v128 > v256 ? v128 : v256, "GB/s", SB_KIND_PEAK);
+    }
+    sb_fmt_size(t[DRAM][0].c.bytes, sz, sizeof(sz));
     snprintf(name, sizeof(name), "Store %s, 128 B/iter loop", sz);
-    sb_report_value(name, big128, "GB/s", SB_KIND_MEASURED);
+    sb_report_value(name, t[DRAM][0].gbps, "GB/s", SB_KIND_MEASURED);
     snprintf(name, sizeof(name), "Store %s, 256 B/iter loop", sz);
-    sb_report_value(name, big256, "GB/s", SB_KIND_MEASURED);
+    sb_report_value(name, t[DRAM][1].gbps, "GB/s", SB_KIND_MEASURED);
 #if defined(__aarch64__)
     sb_report_info("Apple cores skip reading a line before overwriting it only for some loop");
     sb_report_info("shapes (here 128 B/iter); reading each line first halves DRAM store speed.");
 #else
     sb_report_info("Cached x86 stores read each line before writing it (RFO); non-temporal don't.");
 #endif
-
     snprintf(name, sizeof(name), "Store %s, non-temporal", sz);
-    f64 v = 0;
-    sb_status_e s = measure_gbps(store_nt_rep, a->base, (size_t)big, &v);
-    if (s == SB_OK) { sb_report_value(name, v, "GB/s", SB_KIND_MEASURED); }
-    else            { sb_report_error(name, s); }
+    sb_report_value(name, t[DRAM][2].gbps, "GB/s", SB_KIND_MEASURED);
 #if defined(__aarch64__)
     sb_report_info("Non-temporal = stnp, which is only a hint on AArch64.");
 #else
@@ -184,6 +208,9 @@ static void par_measure(const mem_arena *a, const char *name, u32 nthreads, sb_c
         return;
     }
     sb_report_value(name, r.units_per_sec / 1e9, "GB/s", kind);
+    if (r.strayed > SB_MAX_STRAYED) {
+        sb_report_note("reads low: %.0f%% of thread time on E-cores", 100 * r.strayed);
+    }
 }
 
 static void par_sweep(const mem_arena *a) {

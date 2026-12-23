@@ -344,5 +344,4 @@ const sb_section sb_section_sys = {
                   "  Thread create+join: create, first schedule, exit and join of an empty\n"
                   "  thread. All rows: 250 ms warmup, then a fixed 0.5 s window.\n",
     .run        = sys_run,
-    .repeatable = true,
 };

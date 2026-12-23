@@ -317,5 +317,4 @@ const sb_section sb_section_net = {
                   "  above the Unix one points at filter software, not the stack. macOS lists\n"
                   "  active network-filter system extensions when present.\n",
     .run        = net_run,
-    .repeatable = true,
 };

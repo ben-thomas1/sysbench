@@ -17,6 +17,7 @@ verified). The build uses Meson and Ninja; `make` targets wrap them:
 | `make release` | optimized build in `build/release/`, linked as `./bench` — use this for numbers |
 | `make` | debug build with sanitizers and strict warnings, linked as `./bench-debug` |
 | `make install` | release build installed as `sysbench` in `~/.local/bin` (`-Duser_install=false` uses `<prefix>/bin`) |
+| `make test` | fast tests on the debug build (`make test-release`: release build) |
 | `make limits` | run the full suite and save it to `~/.agents/machine_limits.txt` (`LIMITS=<file>` to change); keeps the old file if any result fails |
 | `make smoke` | x86-64 Linux build and run inside Docker (build/run check only) |
 | `make clean` | remove compiled files, keep the build configuration |
@@ -87,6 +88,9 @@ divided by time, and `[estimate]` depend on stated assumptions.
 The exit status is 1 if any result is an error, otherwise 0; skipped (`n/a`)
 results do not count. With `--repeat`, a row that fails in some passes keeps its
 statistics and adds the number of failed passes and the first reason.
+
+Each section ends with the CPU time other programs used while it ran, marked
+`NOISY` above 1.5 CPUs; rerun those sections on a quieter machine.
 
 The full suite normally takes about one to two minutes on recent laptops.
 Run on AC power with other demanding applications idle when comparing results.
@@ -166,12 +170,10 @@ meson setup build/release --buildtype=release -Db_lto=true -Db_pie=true \
 make release
 ```
 
-Generate the Linux model using NumPy only:
+Generate the Linux model (the script's metadata pulls in NumPy):
 
 ```sh
-python3 -m venv .venv
-.venv/bin/python -m pip install numpy
-.venv/bin/python tools/gen_openvino_model.py models/
+uv run tools/gen_openvino_model.py models/
 ./bench --only npu
 ```
 
@@ -206,8 +208,9 @@ parameters so the operation count matches the workload.
   E-cores at full clock. Linux pins P/E threads by affinity; all-core threads are
   unpinned. Intel low-power E-cores ("LPE": efficiency cores outside the L3 that the
   P-cores use) get their own rows. Runs restricted to one core type check which CPU
-  each thread was on, repeat if over 5% of the time was on another type, and report
-  an error after three such attempts (usually other programs need the cores).
+  each thread was on and repeat if over 5% of the time was on another type. After three
+  attempts the row is an error, except when every P-core is in use: other programs
+  then displace some threads, so the value is kept with a "reads low" note.
 - "Ops per cycle" divides by a clock measured with a dependent integer add chain,
   which assumes one cycle per add (an estimate). On Linux, when perf_event is
   permitted, user-mode cycle and instruction counters replace that clock, and
@@ -239,6 +242,9 @@ parameters so the operation count matches the workload.
   one thread over a size sweep, then DRAM with several threads, each streaming
   its own slice for a fixed time window. memcpy rows count bytes read plus bytes
   written (twice the bytes copied); write-allocate traffic is not counted.
+- Single-thread memory rows are the best of 10 trials over 250 ms. Store rows use 16
+  trials interleaved over ~3 s, because Apple P-cores switch between a fast (~140 GB/s)
+  and a slow (~104 GB/s) store mode at the same clock, for up to ~0.9 s at a time.
 - Store rows use half of each P-core cache and a DRAM-sized buffer, so the sizes
   differ between machines. Each is the better of two loop shapes. Some cores (Apple
   M-series) only skip reading a line before overwriting it for certain loop

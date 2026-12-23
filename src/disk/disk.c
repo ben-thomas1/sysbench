@@ -638,5 +638,4 @@ const sb_section sb_section_disk = {
         "  must read the page around a smaller write.\n"
         "  About 10 GB is written per pass on an M4 Pro; needs 3 GiB free.\n",
     .run        = disk_run,
-    .repeatable = true,
 };

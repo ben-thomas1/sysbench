@@ -361,5 +361,4 @@ const sb_section sb_section_matrix = {
                   "  library throughput (2n^3 / time), not hardware peak; every result is\n"
                   "  checked against an FP64 reference outside the timed region.\n",
     .run        = matrix_run,
-    .repeatable = true,
 };

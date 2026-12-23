@@ -1,8 +1,8 @@
 # bench — system benchmark suite
 
 Microbenchmarks for macOS on Apple Silicon (primary dev machine: M4 Pro) and Linux on x86-64.
-C23, plus Objective-C for Metal and Core ML. House style is `~/.agents/C.md` (bstd style) with
-the project prefix `sb_` / `SB_`.
+C23, plus Objective-C for Metal and Core ML. House style is the `c` skill, with the project prefix
+`sb_` / `SB_`; keep the layout of existing code.
 
 ## Status (2026-10)
 
@@ -27,6 +27,7 @@ sysbench/
 ├── docker/                      Ubuntu 24.04 amd64 smoke image + script
 ├── tools/                       spv2h.py, NPU model generators (uv run tools/...)
 ├── models/                      generated NPU models (gitignored)
+├── tests/                       fast tests: report aggregation, core placement
 └── src/
     ├── main.c                   CLI, section list, repeat loop
     ├── core/                    shared API (headers next to .c files)
@@ -49,6 +50,7 @@ sysbench/
 ```
 make            debug: -Og -g3, ASan+UBSan, strict warnings + -Werror on new code -> ./bench-debug
 make release    -O3 -march=native -ffast-math LTO PIE -> ./bench   (ALL reported numbers come from this)
+make test       fast tests on the debug build (make test-release: release build)
 make limits     full suite saved to ~/.agents/machine_limits.txt, only if every result succeeds
 make smoke      Docker x86-64: debug build, AVX2 build+run, SSE2 build+run, AVX-512 compile
 ```
@@ -65,7 +67,7 @@ Use `src/sys/sys.c` or `src/disk/disk.c` as a template.
    `sb_report_error` (or `sb_report_fail` with a reason; both make the exit status 1), unsupported cases with
    `sb_report_skip`, context with `sb_report_info` (printed once), and tables
    with `sb_report_group`. Never `printf` results directly; `--repeat` depends on the report API.
-3. Set `.repeatable = true`. Test names must be stable across passes.
+3. Test names must be stable across passes. Qualify a doubtful value with `sb_report_note` right after it.
 4. Choose the right kind: `SB_KIND_PEAK` (kernel built to saturate a unit), `MEASURED`, `EFFECTIVE` (nominal work /
    time), `ESTIMATE` (depends on an assumption; say which in an info line).
 5. Allocate with `SB_MALLOC`/`SB_FREE`, or `SB_ALIGNED_ALLOC`/`SB_ALIGNED_FREE` for aligned buffers. Code that

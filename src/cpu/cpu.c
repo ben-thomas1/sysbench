@@ -28,7 +28,7 @@ static u64 chunk_for(u32 insns) {
     return c ? c : 1;
 }
 
-static sb_status_e run_kernel(const sb_cpu_kernel *k, const run_cfg *c, f64 *out) {
+static sb_status_e run_kernel(const sb_cpu_kernel *k, const run_cfg *c, f64 *out, f64 *out_strayed) {
     sb_par_cfg cfg = {
         .nthreads  = c->nthreads,
         .place     = c->place,
@@ -40,7 +40,8 @@ static sb_status_e run_kernel(const sb_cpu_kernel *k, const run_cfg *c, f64 *out
     sb_status_e s = sb_par_run(&cfg, &r);
     if (s != SB_OK) { return s; }
     if (r.units_per_sec <= 0) { return SB_ERR_RANGE; }
-    *out = r.units_per_sec * k->ops / 1e9;
+    *out         = r.units_per_sec * k->ops / 1e9;
+    *out_strayed = r.strayed;
     return SB_OK;
 }
 
@@ -53,13 +54,14 @@ static void run_group(const sb_cpu_kernel *ks, u32 nk, const run_cfg *c) {
             sb_report_skip(name, ks[i].skip);
             continue;
         }
-        f64 v = 0;
-        sb_status_e s = run_kernel(&ks[i], c, &v);
+        f64 v = 0, strayed = 0;
+        sb_status_e s = run_kernel(&ks[i], c, &v, &strayed);
         if (s != SB_OK) {
             sb_report_error(name, s);
             continue;
         }
         sb_report_value(name, v, ks[i].unit, c->kind);
+        if (strayed > SB_MAX_STRAYED) { sb_report_note("reads low: %.0f%% of thread time on E-cores", 100 * strayed); }
     }
 }
 
@@ -239,7 +241,7 @@ static sb_status_e cpu_run(void) {
 #endif
     if (p->nperf > 0) {
         if (p->cpu_type[p->cpu_ids[0]] != SB_CORE_ANY) {
-            sb_report_info("  Checked: a P/E run is redone if over 5%% of thread time is on another core type.");
+            sb_report_info("  Checked: a run with over 5%% of thread time on another core type is redone.");
         } else {
             sb_report_info("  NOT checked: the OS did not report each CPU's core type.");
         }
@@ -277,5 +279,4 @@ const sb_section sb_section_cpu = {
                   "  Backends: NEON (FP16/DotProd detected at runtime); SSE2, AVX2 or\n"
                   "  AVX-512 chosen at build time from -march.\n",
     .run        = cpu_run,
-    .repeatable = true,
 };

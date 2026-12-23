@@ -2,8 +2,10 @@
 #include "mem/mem_internal.h"
 #include "core/platform.h"
 #include "core/report.h"
+#include "core/thread.h"
 #include "core/timer.h"
 
+#include <pthread.h>
 #include <stdio.h>
 #include <string.h>
 #include <sys/mman.h>
@@ -11,7 +13,7 @@
 #define ARENA_MAX     (1ULL << 30)
 #define CALIB_NS      2'000'000ULL
 #define TARGET_NS     25'000'000ULL
-#define TIMED_REPS    3
+#define TIMED_REPS    10              /* 250 ms: rides out short interference */
 
 /* --- Shared helpers --- */
 
@@ -29,7 +31,7 @@ u32 mem_rng_below(u64 *state, u32 bound) {
     return (u32)((r * bound) >> 32);
 }
 
-sb_status_e mem_time_best(mem_rep_fn fn, void *ctx, f64 *out_ns_per_rep) {
+sb_status_e mem_calibrate(mem_rep_fn fn, void *ctx, u64 *out_reps) {
     u64 reps = 1;
     u64 dt   = 0;
     for (;;) {
@@ -41,13 +43,19 @@ sb_status_e mem_time_best(mem_rep_fn fn, void *ctx, f64 *out_ns_per_rep) {
         reps *= 2;
     }
     f64 scaled = (f64)reps * (f64)TARGET_NS / (f64)dt;
-    reps = scaled < 1.0 ? 1 : (u64)scaled;
+    *out_reps = scaled < 1.0 ? 1 : (u64)scaled;
+    return SB_OK;
+}
 
+sb_status_e mem_time_best(mem_rep_fn fn, void *ctx, f64 *out_ns_per_rep) {
+    u64         reps = 0;
+    sb_status_e s    = mem_calibrate(fn, ctx, &reps);
+    if (s != SB_OK) { return s; }
     u64 best = UINT64_MAX;
     for (u32 r = 0; r < TIMED_REPS; r++) {
         u64 t0 = sb_timer_now_ns();
         fn(ctx, reps);
-        dt = sb_timer_now_ns() - t0;
+        u64 dt = sb_timer_now_ns() - t0;
         if (dt < best) { best = dt; }
     }
     if (best == 0) { return SB_ERR_RANGE; }
@@ -103,18 +111,22 @@ static void report_platform(void) {
                    mem_kern_isa);
 }
 
-static sb_status_e mem_run(void) {
-    report_platform();
+/* The whole section runs on a placed thread, so single-thread rows stay on a
+ * P-core of a hybrid CPU without changing the main thread. */
+static void *mem_thread(void *out) {
+    sb_status_e *status = out;
+    (void)sb_thread_place_self(SB_CORE_PERF, 0);  /* best effort */
 
     mem_arena   a = {0};
     sb_status_e s = arena_init(&a);
     if (s != SB_OK) {
         sb_report_error("Memory arena", s);
-        return s;
+        *status = s;
+        return NULL;
     }
     char sz[24];
-    sb_report_info("Single-thread tests: best of 3 x ~25 ms after warm-up, in a %s prefaulted buffer.",
-                   sb_fmt_size(a.bytes, sz, sizeof(sz)));
+    sb_report_info("Single-thread tests: best of %u x ~25 ms after warm-up, on a P-core, %s prefaulted buffer.",
+                   TIMED_REPS, sb_fmt_size(a.bytes, sz, sizeof(sz)));
     sb_timer_spin(SB_WARMUP_NS);
 
     s = mem_run_latency(&a);
@@ -122,6 +134,16 @@ static sb_status_e mem_run(void) {
     arena_free(&a);
     if (s == SB_OK) { s = mem_run_atomics(); }
     if (s == SB_OK) { s = mem_run_alloc(); }
+    *status = s;
+    return NULL;
+}
+
+static sb_status_e mem_run(void) {
+    report_platform();
+    sb_status_e s = SB_OK;
+    pthread_t   t;
+    if (pthread_create(&t, NULL, mem_thread, &s) != 0) { return SB_ERR_SYS; }
+    pthread_join(t, NULL);
     return s;
 }
 
@@ -140,5 +162,4 @@ const sb_section sb_section_mem = {
         "  on one line as aggregate Mops/s and per-thread ns/op. malloc+free pairs at\n"
         "  64 B, 4 KiB and 1 MiB, and a held batch of mixed sizes freed in random order.\n",
     .run        = mem_run,
-    .repeatable = true,
 };

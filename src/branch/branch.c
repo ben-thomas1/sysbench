@@ -344,5 +344,4 @@ const sb_section sb_section_branch = {
                   "  split by direction (a usually-taken branch costs more to miss on\n"
                   "  Apple M4) and given in ns and cycles (clock from a dependent add chain).\n",
     .run        = branch_run,
-    .repeatable = true,
 };

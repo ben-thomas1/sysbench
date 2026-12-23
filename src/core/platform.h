@@ -48,3 +48,6 @@ sb_status_e sb_platform_query(sb_platform *out);
 
 /* Process-wide platform facts, queried once by main before any section runs. */
 const sb_platform *sb_platform_get(void);
+
+/* CPU seconds spent by all processes and the kernel since boot; 0 if unknown. */
+f64 sb_platform_busy_s(void);
